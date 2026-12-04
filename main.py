@@ -6,6 +6,8 @@ import json
 import hashlib
 import shutil
 import zipfile
+import ctypes
+import struct
 import decky
 
 # Constants
@@ -14,6 +16,7 @@ XPAD_NOONE_LOCAL_REPO = "/home/deck/repos/xpad-noone"
 XONE_REMOTE_REPO = "https://github.com/dlundqvist/xone"
 XPAD_NOONE_REMOTE_REPO = "https://github.com/forkymcforkface/xpad-noone"
 XPAD_NOONE_VERSION = "1.0"
+DONGLE_PAIRING_GLOB = "/sys/bus/usb/drivers/xone-dongle/*/pairing"
 
 REQUIRED_PACKAGES = [
     "curl",
@@ -26,6 +29,86 @@ REQUIRED_PACKAGES = [
     "libmpc",
     "plymouth",
 ]
+
+
+class FFEnvelope(ctypes.Structure):
+    _fields_ = [
+        (name, ctypes.c_uint16)
+        for name in ("attack_length", "attack_level", "fade_length", "fade_level")
+    ]
+
+
+class FFPeriodic(ctypes.Structure):
+    _fields_ = [
+        ("waveform", ctypes.c_uint16),
+        ("period", ctypes.c_uint16),
+        ("magnitude", ctypes.c_int16),
+        ("offset", ctypes.c_int16),
+        ("phase", ctypes.c_uint16),
+        ("envelope", FFEnvelope),
+        ("custom_len", ctypes.c_uint32),
+        ("custom_data", ctypes.POINTER(ctypes.c_int16)),
+    ]
+
+
+class FFCondition(ctypes.Structure):
+    _fields_ = [
+        ("right_saturation", ctypes.c_uint16),
+        ("left_saturation", ctypes.c_uint16),
+        ("right_coeff", ctypes.c_int16),
+        ("left_coeff", ctypes.c_int16),
+        ("deadband", ctypes.c_uint16),
+        ("center", ctypes.c_int16),
+    ]
+
+
+class FFRumble(ctypes.Structure):
+    _fields_ = [
+        ("strong_magnitude", ctypes.c_uint16),
+        ("weak_magnitude", ctypes.c_uint16),
+    ]
+
+
+class FFUnion(ctypes.Union):
+    _fields_ = [
+        ("periodic", FFPeriodic),
+        ("condition", FFCondition * 2),
+        ("rumble", FFRumble),
+    ]
+
+
+class FFEffect(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint16),
+        ("id", ctypes.c_int16),
+        ("direction", ctypes.c_uint16),
+        ("trigger_button", ctypes.c_uint16),
+        ("trigger_interval", ctypes.c_uint16),
+        ("replay_length", ctypes.c_uint16),
+        ("replay_delay", ctypes.c_uint16),
+        ("effect", FFUnion),
+    ]
+
+
+def _read_optional(path: str) -> str:
+    try:
+        with open(path, "r") as f:
+            return f.read().strip() or "Unknown"
+    except FileNotFoundError:
+        return "Unknown"
+
+
+def _wireless_gamepads() -> tuple:
+    """Find gamepad clients underneath xone dongle interfaces."""
+    pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
+    clients = []
+    for pairing_path in sorted(pairing_paths):
+        interface = os.path.realpath(os.path.dirname(pairing_path))
+        for client in sorted(glob.glob(os.path.join(interface, "gip*", "gip*.*"))):
+            driver = os.path.realpath(os.path.join(client, "driver"))
+            if os.path.basename(driver) == "xone-gip-gamepad":
+                clients.append(client)
+    return bool(pairing_paths), clients
 
 
 def get_clean_env():
@@ -383,6 +466,92 @@ class Plugin:
         except Exception as e:
             decky.logger.error(f"Error checking pairing status: {e}")
             return {"available": False, "pairing": False, "error": str(e)}
+
+    async def get_controllers(self) -> dict:
+        """List currently connected gamepads on xone wireless dongles."""
+        try:
+            available, clients = _wireless_gamepads()
+            controllers = []
+            for client in clients:
+                client_id = os.path.basename(client)
+                controllers.append(
+                    {
+                        "id": client_id,
+                        "battery": _read_optional(
+                            os.path.join(
+                                client, "power_supply", client_id, "capacity_level"
+                            )
+                        ),
+                        "firmware": _read_optional(
+                            os.path.join(client, "firmware_version")
+                        ),
+                    }
+                )
+            return {"available": available, "controllers": controllers}
+        except OSError as e:
+            decky.logger.error(f"Error reading controllers: {e}")
+            return {"error": str(e)}
+
+    async def identify_controller(self, client_id: str) -> dict:
+        """Play a short rumble on a currently connected wireless gamepad."""
+        import fcntl
+
+        try:
+            _, clients = _wireless_gamepads()
+            client = next(
+                (p for p in clients if os.path.basename(p) == client_id), None
+            )
+            if client is None:
+                return {"success": False, "error": "Controller is no longer connected"}
+            events = sorted(
+                glob.glob(os.path.join(client, "input", "input*", "event*"))
+            )
+            if not events:
+                return {"success": False, "error": "Controller input is not available"}
+
+            event_name = os.path.basename(events[0])
+            if not event_name.startswith("event") or not event_name[5:].isdigit():
+                return {"success": False, "error": "Invalid controller input device"}
+            fd = os.open(
+                os.path.join("/dev/input", event_name), os.O_RDWR | os.O_NONBLOCK
+            )
+            try:
+                # The event node may have been reused during a disconnect.
+                device_number = _read_optional(os.path.join(events[0], "dev"))
+                stat = os.fstat(fd)
+                if (
+                    device_number
+                    != f"{os.major(stat.st_rdev)}:{os.minor(stat.st_rdev)}"
+                ):
+                    raise OSError("Controller input changed; try again")
+
+                effect = FFEffect()
+                effect.type = 0x50  # FF_RUMBLE
+                effect.id = -1
+                effect.replay_length = 500
+                effect.effect.rumble.strong_magnitude = 0x8000
+                effect.effect.rumble.weak_magnitude = 0x8000
+                data = bytearray(effect)
+                upload = (
+                    (1 << 30) | (ctypes.sizeof(FFEffect) << 16) | (ord("E") << 8) | 0x80
+                )
+                fcntl.ioctl(fd, upload, data, True)
+                effect_id = FFEffect.from_buffer_copy(data).id
+                try:
+                    event = struct.pack("@llHHi", 0, 0, 0x15, effect_id, 1)
+                    if os.write(fd, event) != len(event):
+                        raise OSError("Could not start controller vibration")
+                    await asyncio.sleep(0.6)
+                finally:
+                    fcntl.ioctl(
+                        fd, (1 << 30) | (4 << 16) | (ord("E") << 8) | 0x81, effect_id
+                    )
+            finally:
+                os.close(fd)
+            return {"success": True}
+        except OSError as e:
+            decky.logger.error(f"Error identifying controller {client_id}: {e}")
+            return {"success": False, "error": str(e)}
 
     async def _check_kernel_mismatch(self):
         """Check if the kernel has changed since last install and emit event if so"""

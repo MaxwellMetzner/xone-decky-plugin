@@ -15,6 +15,7 @@ xone is a modern replacement for xpad, aiming to be compatible with Microsoft's 
 - **One-click driver installation** - Install the xone and xpad-noone drivers directly from Gaming Mode
 - **Easy uninstallation** - Remove drivers cleanly with a single click
 - **Pairing mode control** - Enable/disable dongle pairing mode without leaving Gaming Mode
+- **Wireless controller status** - See connected gamepads, coarse battery levels and firmware versions, and identify a controller with a short rumble
 - **SteamOS update detection** - Automatically notifies you when drivers need reinstalling after a system update
 
 ## Screenshots
@@ -38,6 +39,8 @@ xone is a modern replacement for xpad, aiming to be compatible with Microsoft's 
 Since this plugin is not on the Decky Store, you won't get automatic updates through the store/Decky Loader.
 
 Starting with version 0.3.0, the plugin includes a built-in auto-update system. When a new release is detected, a button will appear allowing you to download and install the update seamlessly. The Quick Access Menu will briefly refresh to apply the changes.
+
+The updater installs releases from the original upstream repository. Applying an upstream update to a customized build can replace its changes.
 
 ### Building from Source
 
@@ -67,6 +70,12 @@ VS Code tasks (`.vscode/tasks.json`) are also provided for the above via **Termi
 2. Hold the pairing button on your Xbox controller until the Xbox logo blinks rapidly
 3. The controller will connect automatically
 4. Disable pairing mode after successful connection
+
+### Connected Controllers
+
+The wireless controller list refreshes while the plugin is open. The `gip` identifiers are temporary and can change after reconnecting. **Detect** plays a short rumble; it requires force feedback to be enabled in the xone driver. Battery level and firmware are shown as `Unknown` when the driver does not report them. Battery levels are coarse categories, not percentages.
+
+The driver does not expose a reliable mapping from each gamepad to the dongle's power-off slots, so individual power-off is not offered. Firmware is displayed without an update warning because the driver does not provide authoritative model-specific latest versions.
 
 ## After SteamOS Updates
 

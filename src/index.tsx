@@ -38,6 +38,23 @@ const getPairingStatus = callable<
 }
 >('get_pairing_status')
 
+interface Controller {
+  id: string
+  battery: string
+  firmware: string
+}
+
+const getControllers = callable<[], {
+  available: boolean
+  controllers: Controller[]
+  error?: never
+} | { error: string }>('get_controllers')
+
+const identifyController = callable<[id: string], {
+  success: boolean
+  error?: string
+}>('identify_controller')
+
 const installDrivers = callable<
 [],
 {
@@ -108,6 +125,10 @@ function Content (): React.ReactElement {
   const [pairingAvailable, setPairingAvailable] = useState<boolean>(false)
   const [isPairing, setIsPairing] = useState<boolean>(false)
   const [pairingLoading, setPairingLoading] = useState<boolean>(false)
+  const [controllers, setControllers] = useState<Controller[]>([])
+  const [controllersAvailable, setControllersAvailable] = useState<boolean | null>(null)
+  const [controllersError, setControllersError] = useState<string | null>(null)
+  const [identifying, setIdentifying] = useState<string | null>(null)
   const [updateInfo, setUpdateInfo] = useState<{
     available: boolean
     version?: string
@@ -170,6 +191,47 @@ function Content (): React.ReactElement {
 
     return () => clearInterval(pollInterval)
   }, [])
+
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    const refresh = async (): Promise<void> => {
+      try {
+        const result = await getControllers()
+        if (!active) return
+        if (result.error !== undefined) {
+          setControllersError(result.error)
+        } else {
+          setControllers(result.controllers)
+          setControllersAvailable(result.available)
+          setControllersError(null)
+        }
+      } catch (e) {
+        if (active) setControllersError(String(e))
+      } finally {
+        if (active) timer = setTimeout(() => { void refresh() }, 3000)
+      }
+    }
+    void refresh()
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [])
+
+  const handleIdentify = async (id: string): Promise<void> => {
+    setIdentifying(id)
+    try {
+      const result = await identifyController(id)
+      if (!result.success) {
+        toaster.toast({ title: 'Controller identification failed', body: result.error ?? 'Unknown error', duration: 5000 })
+      }
+    } catch (e) {
+      toaster.toast({ title: 'Controller identification failed', body: String(e), duration: 5000 })
+    } finally {
+      setIdentifying(null)
+    }
+  }
 
   const handleInstall = async (): Promise<void> => {
     setIsInstalling(true)
@@ -287,32 +349,46 @@ function Content (): React.ReactElement {
 
   return (
     <PanelSection>
-      {/* Driver Status */}
       <PanelSectionRow>
-        <div style={{
-          padding: '10px',
-          backgroundColor: isInstalled ? '#5ba32b' : '#de9c28',
-          borderRadius: '8px',
-          textAlign: 'center'
-        }}
-        >
-          <span style={{ fontWeight: 'bold', color: '#fff' }}>
-            {isInstalled ? 'Drivers Installed' : 'Drivers Not Installed'}
-          </span>
+        <div style={{ fontWeight: 'bold', padding: '4px 0' }}>
+          {controllersError !== null
+            ? `Controllers unavailable: ${controllersError}`
+            : controllersAvailable === null
+              ? 'Checking wireless controllers...'
+              : controllersAvailable
+                ? `Wireless controllers: ${controllers.length}`
+                : 'Wireless dongle not detected'}
         </div>
       </PanelSectionRow>
+      {controllersError === null && controllersAvailable === true && controllers.map((controller) => (
+        <PanelSectionRow key={controller.id}>
+          <ButtonItem
+            layout='inline'
+            label={`Controller ${controller.id}`}
+            description={`Battery: ${controller.battery} | Firmware: ${controller.firmware}`}
+            disabled={identifying !== null}
+            onClick={() => { void handleIdentify(controller.id) }}
+          >
+            {identifying === controller.id ? 'Detecting...' : 'Detect'}
+          </ButtonItem>
+        </PanelSectionRow>
+      ))}
 
-      {/* Driver Controls */}
       <PanelSectionRow>
-        <ButtonItem layout='below' onClick={() => { void handleInstall() }} disabled={isInstalling || isUninstalling}>
-          {isInstalling ? 'Installing...' : isInstalled ? 'Reinstall Drivers' : 'Install Drivers'}
+        <ButtonItem
+          layout='inline'
+          label={isInstalled ? 'Drivers installed' : 'Drivers not installed'}
+          onClick={() => { void handleInstall() }}
+          disabled={isInstalling || isUninstalling}
+        >
+          {isInstalling ? 'Installing...' : isInstalled ? 'Reinstall' : 'Install'}
         </ButtonItem>
       </PanelSectionRow>
 
       {isInstalled && (
         <PanelSectionRow>
-          <ButtonItem layout='below' onClick={() => { void handleUninstall() }} disabled={isInstalling || isUninstalling}>
-            {isUninstalling ? 'Uninstalling...' : 'Uninstall Drivers'}
+          <ButtonItem layout='inline' label='Remove drivers' onClick={() => { void handleUninstall() }} disabled={isInstalling || isUninstalling}>
+            {isUninstalling ? 'Uninstalling...' : 'Uninstall'}
           </ButtonItem>
         </PanelSectionRow>
       )}
