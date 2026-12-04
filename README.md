@@ -10,6 +10,9 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin to in
 
 xone is a modern replacement for xpad, aiming to be compatible with Microsoft's Game Input Protocol (GIP). Installing xone will disable the xpad kernel driver. If you still use Xbox or Xbox 360 peripherals, this plugin also installs [xpad-noone](https://github.com/forkymcforkface/xpad-noone) as a replacement for xpad.
 
+The upstream xone installer also blacklists and may unload `mt76x2u`, which can
+affect other USB Wi-Fi devices that use that driver.
+
 ## Features
 
 - **One-click driver installation** - Install the xone and xpad-noone drivers directly from Gaming Mode
@@ -17,6 +20,7 @@ xone is a modern replacement for xpad, aiming to be compatible with Microsoft's 
 - **Pairing mode control** - Enable/disable dongle pairing mode without leaving Gaming Mode
 - **Wireless controller status** - See connected gamepads, coarse battery levels and firmware versions, and identify a controller with a short rumble
 - **SteamOS update detection** - Automatically notifies you when drivers need reinstalling after a system update
+- **Persistent messages** - Keep installation errors, reboot instructions, and diagnostic output visible until dismissed
 
 ## Screenshots
 
@@ -64,6 +68,11 @@ VS Code tasks (`.vscode/tasks.json`) are also provided for the above via **Termi
 3. Click on "Xone Driver Manager"
 4. Click **Install Drivers** to install the drivers
 
+Messages and instructions remain in the plugin until dismissed, and are saved
+in browser storage when available. Installation messages can include expandable
+diagnostic output, including package manager errors. **Dismiss** permanently
+removes the message when storage is available.
+
 ### Pairing a Controller to the Dongle
 
 1. Click the toggle to enable pairing mode (dongle LED will blink)
@@ -71,9 +80,36 @@ VS Code tasks (`.vscode/tasks.json`) are also provided for the above via **Termi
 3. The controller will connect automatically
 4. Disable pairing mode after successful connection
 
+If changing pairing mode reports a USB communication error, the plugin keeps
+the reconnect instruction visible for that adapter even if its status can
+still be read. Unplug and reconnect the Xbox adapter itself, then try pairing
+again. The plugin does not automatically toggle pairing as a health check:
+pairing changes the adapter's radio state, and reading status alone does not
+prove that the adapter is working.
+
+If the adapter is unavailable, **Refresh adapter** retries the xone driver on a
+single recognized, unbound Xbox adapter interface. After a USB communication error,
+it can also disconnect and reconnect xone on the same adapter; this can disconnect
+its Xbox controllers. It does not reset or power-cycle the adapter, dock, or
+other USB devices, and does not unbind another driver. This is not a physical
+power cycle and may not fix a USB protocol error. If Linux cannot identify the
+adapter (for example, because USB enumeration failed), refresh cannot reach it.
+Unplug and reconnect the Xbox adapter itself, leaving the dock and other USB
+devices connected. Try another port if needed. A lit adapter does not prove that
+the xone driver is communicating with it. If the problem persists, inspect the
+current boot's kernel messages in Desktop Mode:
+
+```bash
+journalctl -k -b --no-pager | grep -Ei 'xone|firmware|usb|xhci|hub|hid-steam'
+```
+
+Review the output before sharing it. USB errors can have several causes, including
+shared dock or hub problems; a driver reinstall or reboot is not guaranteed to fix
+them, and other devices may still be affected by such problems.
+
 ### Connected Controllers
 
-The wireless controller list refreshes while the plugin is open. The `gip` identifiers are temporary and can change after reconnecting. **Detect** plays a short rumble; it requires force feedback to be enabled in the xone driver. Battery level and firmware are shown as `Unknown` when the driver does not report them. Battery levels are coarse categories, not percentages.
+The wireless controller list refreshes while the plugin is open. Controller numbers reflect the current list order and can change after reconnecting; they are not permanent identities. The underlying `gip` names are temporary driver identifiers, not model or pairing numbers. **Detect** plays a short rumble; it requires force feedback to be enabled in the xone driver. Battery level and firmware are shown as `Unknown` when the driver does not report them. Battery levels are coarse categories, not percentages.
 
 The driver does not expose a reliable mapping from each gamepad to the dongle's power-off slots, so individual power-off is not offered. Firmware is displayed without an update warning because the driver does not provide authoritative model-specific latest versions.
 

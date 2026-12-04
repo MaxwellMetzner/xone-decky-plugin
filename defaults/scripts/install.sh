@@ -61,7 +61,7 @@ check_kernel_header_mismatch() {
 
             log_info "Attempting to upgrade kernel package: $linux_pkg"
 
-            if pacman -S "$linux_pkg" --noconfirm >/dev/null 2>&1; then
+            if pacman -S "$linux_pkg" --noconfirm >/dev/null; then
                 log_info "Kernel package upgraded successfully!"
                 echo "KERNEL_UPGRADED"
                 return 0  # Fixed, reboot needed
@@ -113,7 +113,10 @@ init_pacman() {
     fi
     
     log_info "Refreshing pacman keys..."
-    pacman-key --populate archlinux holo >/dev/null 2>&1 || true
+    if ! pacman-key --populate archlinux holo; then
+        log_error "Failed to populate the pacman keyring. Check the GPG errors above and retry."
+        return 1
+    fi
 }
 
 # Install linux headers for current kernel
@@ -255,46 +258,45 @@ setup_xpad_noone_repo() {
 
 # Install xone driver
 install_xone() {
-    if dkms status xone 2>/dev/null | grep -q "installed"; then
+    if dkms status -m xone -k "$(uname -r)" 2>/dev/null | grep -q "installed"; then
         log_info "xone driver already installed"
-        return 0
-    fi
-    
-    log_info "Installing xone driver..."
-    cd "$XONE_LOCAL_REPO"
-    
-    # Run the install script and capture output to check for errors
-    local install_output install_exit_code=0
-    install_output=$(./install.sh --release 2>&1) || install_exit_code=$?
+    else
+        log_info "Installing xone driver..."
+        cd "$XONE_LOCAL_REPO"
 
-    # Check for kernel header mismatch error
-    if echo "$install_output" | grep -q "Your kernel headers for kernel .* cannot be found"; then
-        local mismatch_result=0
-        check_kernel_header_mismatch "$install_output" || mismatch_result=$?
-        if [ $mismatch_result -eq 0 ]; then
-            echo "REBOOT_REQUIRED"
-            return 100  # Special code for reboot needed
-        elif [ $mismatch_result -eq 2 ]; then
-            log_error "xone installation failed - kernel header mismatch could not be fixed"
+        # Run the install script and capture output to check for errors
+        local install_output install_exit_code=0
+        install_output=$(./install.sh --release 2>&1) || install_exit_code=$?
+
+        # Check for kernel header mismatch error
+        if echo "$install_output" | grep -q "Your kernel headers for kernel .* cannot be found"; then
+            local mismatch_result=0
+            check_kernel_header_mismatch "$install_output" || mismatch_result=$?
+            if [ $mismatch_result -eq 0 ]; then
+                echo "REBOOT_REQUIRED"
+                return 100  # Special code for reboot needed
+            elif [ $mismatch_result -eq 2 ]; then
+                log_error "xone installation failed - kernel header mismatch could not be fixed"
+                echo "$install_output"
+                return 1
+            fi
+        fi
+
+        if [ $install_exit_code -ne 0 ]; then
+            log_error "xone installation failed with exit code $install_exit_code"
             echo "$install_output"
             return 1
         fi
     fi
-    
-    # Check if installation failed for other reasons
-    if [ $install_exit_code -ne 0 ]; then
-        log_error "xone installation failed with exit code $install_exit_code"
-        echo "$install_output"
-        return 1
-    fi
-    
-    log_info "Downloading xone firmware..."
+
+    cd "$XONE_LOCAL_REPO"
+    log_info "Checking xone firmware..."
     ./install/firmware.sh --skip-disclaimer
 }
 
 # Install xpad-noone driver
 install_xpad_noone() {
-    if dkms status xpad-noone 2>/dev/null | grep -q "installed"; then
+    if dkms status -m xpad-noone -k "$(uname -r)" 2>/dev/null | grep -q "installed"; then
         log_info "xpad-noone driver already installed"
         return 0
     fi
@@ -302,7 +304,9 @@ install_xpad_noone() {
     log_info "Installing xpad-noone driver..."
     
     modprobe -r xpad-noone 2>/dev/null || true
-    cp -r "$XPAD_NOONE_LOCAL_REPO" "/usr/src/xpad-noone-$XPAD_NOONE_VERSION"
+    if [ ! -d "/usr/src/xpad-noone-$XPAD_NOONE_VERSION" ]; then
+        cp -r "$XPAD_NOONE_LOCAL_REPO" "/usr/src/xpad-noone-$XPAD_NOONE_VERSION"
+    fi
     
     # Run dkms install and capture output to check for errors
     local dkms_output dkms_exit_code=0
@@ -334,20 +338,22 @@ install_xpad_noone() {
 load_modules() {
     log_info "Loading kernel modules..."
     
-    # Load xone_dongle
+    # Configure autoload even if the modules were already loaded.
+    echo "xone-dongle" > /etc/modules-load.d/xone-dongle.conf
+    echo "xpad-noone" > /etc/modules-load.d/xpad-noone.conf
+
     if ! lsmod | grep -q xone_dongle; then
-        modprobe xone_dongle || log_error "Failed to load xone_dongle module"
-        
-        # Set up autoload
-        echo "xone-dongle" > /etc/modules-load.d/xone-dongle.conf
+        if ! modprobe xone_dongle; then
+            log_error "Failed to load xone_dongle module"
+            return 1
+        fi
     fi
     
-    # Load xpad-noone
     if ! lsmod | grep -q xpad_noone; then
-        modprobe xpad-noone || log_error "Failed to load xpad-noone module"
-        
-        # Set up autoload
-        echo "xpad-noone" > /etc/modules-load.d/xpad-noone.conf
+        if ! modprobe xpad-noone; then
+            log_error "Failed to load xpad-noone module"
+            return 1
+        fi
     fi
     
     # Remove conflicting xpad.conf if exists

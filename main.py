@@ -8,6 +8,8 @@ import shutil
 import zipfile
 import ctypes
 import struct
+import errno
+import re
 import decky
 
 # Constants
@@ -17,6 +19,10 @@ XONE_REMOTE_REPO = "https://github.com/dlundqvist/xone"
 XPAD_NOONE_REMOTE_REPO = "https://github.com/forkymcforkface/xpad-noone"
 XPAD_NOONE_VERSION = "1.0"
 DONGLE_PAIRING_GLOB = "/sys/bus/usb/drivers/xone-dongle/*/pairing"
+USB_DEVICE_GLOB = "/sys/bus/usb/devices/*/idVendor"
+XONE_DONGLE_PRODUCTS = {"02e6", "02fe", "02f9", "091e"}
+XONE_DRIVER_BIND = "/sys/bus/usb/drivers/xone-dongle/bind"
+XONE_DRIVER_UNBIND = "/sys/bus/usb/drivers/xone-dongle/unbind"
 
 REQUIRED_PACKAGES = [
     "curl",
@@ -111,6 +117,62 @@ def _wireless_gamepads() -> tuple:
     return bool(pairing_paths), clients
 
 
+def _dongle_usb_devices() -> list:
+    devices = []
+    for vendor_path in glob.glob(USB_DEVICE_GLOB):
+        try:
+            with open(vendor_path, "r") as f:
+                vendor = f.read().strip().lower()
+            if vendor != "045e":
+                continue
+            with open(
+                os.path.join(os.path.dirname(vendor_path), "idProduct"), "r"
+            ) as f:
+                product = f.read().strip().lower()
+            if product in XONE_DONGLE_PRODUCTS:
+                devices.append(os.path.dirname(vendor_path))
+        except FileNotFoundError:
+            continue
+    return devices
+
+
+def _usb_device_identity(device: str) -> tuple:
+    info = os.stat(device)
+    with open(os.path.join(device, "busnum"), "r") as f:
+        bus = f.read().strip()
+    with open(os.path.join(device, "devnum"), "r") as f:
+        number = f.read().strip()
+    if not bus.isdigit() or not number.isdigit():
+        raise ValueError("Invalid USB device identity")
+    return info.st_dev, info.st_ino, bus, number
+
+
+def _dongle_unavailable_message() -> str:
+    try:
+        if _dongle_usb_devices():
+            return (
+                "Xbox wireless adapter detected by USB, but the xone driver is not "
+                "reporting it. Reconnect the adapter or try another USB port; if "
+                "it remains unavailable, check the driver and kernel logs."
+            )
+    except OSError as e:
+        decky.logger.error(f"Could not inspect USB devices: {e}")
+    return (
+        "No xone wireless adapter is available. Unplug and reconnect the Xbox adapter "
+        "itself or try another USB port; a lit adapter does not mean Linux detected it."
+    )
+
+
+def _pairing_error(error: OSError) -> str:
+    if error.errno in {errno.EPROTO, errno.EREMOTEIO}:
+        return (
+            f"Xbox adapter communication error (errno {error.errno}). "
+            "Unplug and reconnect the Xbox adapter itself, then try pairing again. "
+            "Other USB devices can stay connected."
+        )
+    return str(error)
+
+
 def get_clean_env():
     """Get a clean environment for subprocess calls.
 
@@ -173,15 +235,25 @@ class Plugin:
         try:
             env = get_clean_env()
 
+            current_kernel = subprocess.run(
+                ["uname", "-r"], capture_output=True, text=True, env=env, check=True
+            ).stdout.strip()
             xone_result = subprocess.run(
-                ["dkms", "status", "xone"], capture_output=True, text=True, env=env
-            )
-            xpad_result = subprocess.run(
-                ["dkms", "status", "xpad-noone"],
+                ["dkms", "status", "-m", "xone", "-k", current_kernel],
                 capture_output=True,
                 text=True,
                 env=env,
             )
+            xpad_result = subprocess.run(
+                ["dkms", "status", "-m", "xpad-noone", "-k", current_kernel],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            for result in (xone_result, xpad_result):
+                if result.returncode != 0:
+                    raise RuntimeError(result.stderr.strip() or "dkms status failed")
 
             # Log the results for debugging
             decky.logger.info(
@@ -452,20 +524,46 @@ class Plugin:
 
     async def get_pairing_status(self) -> dict:
         """Check if dongle is in pairing mode"""
+        pairing_path = None
         try:
-            pairing_paths = glob.glob("/sys/bus/usb/drivers/xone-dongle/*/pairing")
+            pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
             if not pairing_paths:
                 decky.logger.info("No pairing path found")
-                return {"available": False, "pairing": False}
+                return {
+                    "available": False,
+                    "pairing": False,
+                    "error": _dongle_unavailable_message(),
+                }
 
-            with open(pairing_paths[0], "r") as f:
+            pairing_path = pairing_paths[0]
+            with open(pairing_path, "r") as f:
                 status = f.read().strip()
                 decky.logger.info(f"Pairing status from hardware: '{status}'")
 
-            return {"available": True, "pairing": status == "1"}
-        except Exception as e:
+            recovery_interface = getattr(self, "_recovery_interface", None)
+            recovery_available = recovery_interface is not None and any(
+                self._recovery_matches(os.path.dirname(path)) for path in pairing_paths
+            )
+            if recovery_interface is not None and not recovery_available:
+                self._recovery_interface = None
+                self._recovery_identity = None
+                self._recovery_error = None
+            result = {
+                "available": True,
+                "pairing": status == "1",
+                "recovery_available": recovery_available,
+            }
+            if recovery_available and getattr(self, "_recovery_error", None):
+                result["error"] = self._recovery_error
+            return result
+        except OSError as e:
             decky.logger.error(f"Error checking pairing status: {e}")
-            return {"available": False, "pairing": False, "error": str(e)}
+            return {
+                "available": False,
+                "pairing": False,
+                "error": _pairing_error(e),
+                "recovery_available": self._record_pairing_error(e, pairing_path),
+            }
 
     async def get_controllers(self) -> dict:
         """List currently connected gamepads on xone wireless dongles."""
@@ -556,10 +654,6 @@ class Plugin:
     async def _check_kernel_mismatch(self):
         """Check if the kernel has changed since last install and emit event if so"""
         try:
-            status = await self.get_install_status()
-            if not status.get("fully_installed"):
-                return  # Not installed, nothing to check
-
             # Get current kernel version
             current_kernel = subprocess.run(
                 ["uname", "-r"], capture_output=True, text=True, env=get_clean_env()
@@ -580,7 +674,7 @@ class Plugin:
                     await decky.emit(
                         "kernel_update_detected", saved_kernel, current_kernel
                     )
-            else:
+            elif (await self.get_install_status()).get("fully_installed"):
                 # First run after install, save current kernel
                 await self._save_kernel_version(current_kernel)
 
@@ -610,29 +704,187 @@ class Plugin:
     # Pairing Methods
     # =========================================================================
 
+    def _record_pairing_error(self, error: OSError, pairing_path: str | None) -> bool:
+        if error.errno not in {errno.EPROTO, errno.EREMOTEIO} or pairing_path is None:
+            return False
+        interface = os.path.realpath(os.path.dirname(pairing_path))
+        try:
+            identity = _usb_device_identity(os.path.dirname(interface))
+        except (OSError, ValueError) as e:
+            decky.logger.error(f"Could not identify adapter for recovery: {e}")
+            self._recovery_interface = None
+            self._recovery_identity = None
+            self._recovery_error = None
+            return False
+        self._recovery_interface = interface
+        self._recovery_identity = identity
+        self._recovery_error = _pairing_error(error)
+        return True
+
+    def _recovery_matches(self, interface: str) -> bool:
+        interface = os.path.realpath(interface)
+        if interface != getattr(self, "_recovery_interface", None):
+            return False
+        try:
+            return _usb_device_identity(os.path.dirname(interface)) == getattr(
+                self, "_recovery_identity", None
+            )
+        except (OSError, ValueError) as e:
+            decky.logger.error(f"Could not verify adapter for recovery: {e}")
+            return False
+
+    async def refresh_dongle(self) -> dict:
+        """Retry xone on one adapter, reconnecting only a failed interface."""
+        if getattr(self, "_refresh_in_progress", False):
+            return {
+                "success": False,
+                "error": "An adapter refresh is already in progress.",
+            }
+        self._refresh_in_progress = True
+        try:
+            recovery_interface = getattr(self, "_recovery_interface", None)
+            if glob.glob(DONGLE_PAIRING_GLOB) and recovery_interface is None:
+                return {
+                    "success": False,
+                    "error": "The adapter is already detected; no refresh was needed.",
+                }
+            devices = _dongle_usb_devices()
+            if not devices:
+                return {
+                    "success": False,
+                    "error": "Linux could not identify an Xbox adapter, so its driver cannot be refreshed. Unplug and reconnect the Xbox adapter itself, leaving other USB devices connected.",
+                }
+            if len(devices) != 1:
+                return {
+                    "success": False,
+                    "error": "Multiple Xbox wireless adapters were detected; no refresh was performed.",
+                }
+
+            device = devices[0]
+            identity = _usb_device_identity(device)
+            name = os.path.basename(device)
+            if not re.fullmatch(r"\d+-\d+(?:\.\d+)*", name):
+                raise ValueError("Invalid USB adapter identity")
+            interfaces = glob.glob(os.path.join(device, f"{name}:*"))
+            if len(interfaces) != 1:
+                return {
+                    "success": False,
+                    "error": "The adapter has no single identifiable USB interface; unplug and reconnect the Xbox adapter itself.",
+                }
+            interface = interfaces[0]
+            interface_name = os.path.basename(interface)
+            if not re.fullmatch(
+                re.escape(name) + r":\d+\.\d+", interface_name
+            ) or os.path.dirname(os.path.realpath(interface)) != os.path.realpath(
+                device
+            ):
+                raise ValueError("USB adapter interface changed")
+            if not os.path.exists(XONE_DRIVER_BIND):
+                return {
+                    "success": False,
+                    "error": "The xone dongle driver is not loaded. Reinstall the drivers or reconnect the adapter.",
+                }
+            driver_path = os.path.join(interface, "driver")
+            xone_driver = os.path.realpath(os.path.dirname(XONE_DRIVER_BIND))
+            bound = os.path.lexists(driver_path)
+            if bound and (
+                os.path.realpath(driver_path) != xone_driver
+                or not self._recovery_matches(interface)
+            ):
+                return {
+                    "success": False,
+                    "error": "The adapter is bound to another driver or has no recorded USB protocol error. No driver was disconnected.",
+                }
+            if bound and not os.path.exists(XONE_DRIVER_UNBIND):
+                raise OSError("The xone driver unbind control is unavailable")
+            if (
+                devices != _dongle_usb_devices()
+                or identity != _usb_device_identity(device)
+                or (not bound and glob.glob(DONGLE_PAIRING_GLOB))
+            ):
+                raise ValueError("USB adapter changed or was detected")
+
+            def write_driver_control(path: str):
+                with open(path, "w") as f:
+                    f.write(interface_name)
+
+            def reconnect_interface():
+                if bound:
+                    # Only this identified xone interface may be disconnected.
+                    if os.path.realpath(
+                        driver_path
+                    ) != xone_driver or not self._recovery_matches(interface):
+                        raise ValueError("Adapter driver changed")
+                    write_driver_control(XONE_DRIVER_UNBIND)
+                    if (
+                        devices != _dongle_usb_devices()
+                        or identity != _usb_device_identity(device)
+                    ):
+                        raise ValueError("USB adapter changed after driver disconnect")
+                if os.path.lexists(driver_path):
+                    if os.path.realpath(driver_path) != xone_driver:
+                        raise ValueError("Another driver claimed the adapter")
+                else:
+                    write_driver_control(XONE_DRIVER_BIND)
+
+            await asyncio.to_thread(reconnect_interface)
+
+            for attempt in range(36):
+                if (
+                    os.path.exists(os.path.join(interface, "pairing"))
+                    and os.path.realpath(driver_path) == xone_driver
+                ):
+                    return {
+                        "success": True,
+                        "message": "The xone driver reconnected to the adapter. Try pairing again; if the USB error returns, unplug and reconnect the Xbox adapter itself.",
+                    }
+                if attempt < 35:
+                    await asyncio.sleep(1)
+            return {
+                "success": False,
+                "error": "The adapter is still not detected by xone. Unplug and reconnect the Xbox adapter itself and check the kernel logs.",
+            }
+        except (OSError, ValueError) as e:
+            decky.logger.error(f"Could not refresh Xbox wireless adapter: {e}")
+            return {
+                "success": False,
+                "error": f"Adapter refresh failed: {e}. Unplug and reconnect the Xbox adapter itself and try again.",
+            }
+        finally:
+            self._refresh_in_progress = False
+
     async def enable_pairing(self) -> dict:
         """Enable pairing mode on the dongle"""
+        path = None
         try:
-            pairing_paths = glob.glob("/sys/bus/usb/drivers/xone-dongle/*/pairing")
+            pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
             if not pairing_paths:
-                return {"success": False, "error": "No dongle found"}
+                return {"success": False, "error": _dongle_unavailable_message()}
 
             for path in pairing_paths:
                 with open(path, "w") as f:
                     f.write("1")
 
             decky.logger.info("Pairing mode enabled")
+            self._recovery_interface = None
+            self._recovery_identity = None
+            self._recovery_error = None
             return {"success": True}
-        except Exception as e:
+        except OSError as e:
             decky.logger.error(f"Error enabling pairing: {e}")
-            return {"success": False, "error": str(e)}
+            return {
+                "success": False,
+                "error": _pairing_error(e),
+                "recovery_available": self._record_pairing_error(e, path),
+            }
 
     async def disable_pairing(self) -> dict:
         """Disable pairing mode on the dongle"""
+        path = None
         try:
-            pairing_paths = glob.glob("/sys/bus/usb/drivers/xone-dongle/*/pairing")
+            pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
             if not pairing_paths:
-                return {"success": False, "error": "No dongle found"}
+                return {"success": False, "error": _dongle_unavailable_message()}
 
             for path in pairing_paths:
                 with open(path, "w") as f:
@@ -640,9 +892,13 @@ class Plugin:
 
             decky.logger.info("Pairing mode disabled")
             return {"success": True}
-        except Exception as e:
+        except OSError as e:
             decky.logger.error(f"Error disabling pairing: {e}")
-            return {"success": False, "error": str(e)}
+            return {
+                "success": False,
+                "error": _pairing_error(e),
+                "recovery_available": self._record_pairing_error(e, path),
+            }
 
     # =========================================================================
     # Installation Methods
