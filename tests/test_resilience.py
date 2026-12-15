@@ -2,7 +2,6 @@ import asyncio
 import errno
 import importlib
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +22,11 @@ class PairingRecoveryTests(unittest.TestCase):
             interface.mkdir(parents=True)
             (device / "busnum").write_text("1")
             (device / "devnum").write_text("4")
+            (device / "idVendor").write_text("045e")
+            (device / "idProduct").write_text("02fe")
+            driver = Path(temp) / "xone-dongle"
+            driver.mkdir()
+            (interface / "driver").symlink_to(driver, target_is_directory=True)
             pairing = interface / "pairing"
             pairing.write_text("0")
             real_open = open
@@ -34,6 +38,10 @@ class PairingRecoveryTests(unittest.TestCase):
 
             with (
                 patch.object(main, "DONGLE_PAIRING_GLOB", str(pairing)),
+                patch.object(
+                    main, "USB_DEVICE_GLOB", str(Path(temp) / "*" / "idVendor")
+                ),
+                patch.object(main, "XONE_DRIVER_BIND", str(driver / "bind")),
                 patch.object(main.errno, "EPROTO", 71),
                 patch("builtins.open", side_effect=pairing_error),
             ):
@@ -88,7 +96,14 @@ class PairingRecoveryTests(unittest.TestCase):
                 args, 0, stdout="old-kernel: installed", stderr=""
             )
 
-        with patch.object(main.subprocess, "run", side_effect=run):
+        with (
+            patch.object(main.runtime, "run", new=AsyncMock(side_effect=run)),
+            patch.object(
+                main.os,
+                "uname",
+                return_value=types.SimpleNamespace(release="current-kernel"),
+            ),
+        ):
             result = asyncio.run(main.Plugin().get_install_status())
         self.assertFalse(result["fully_installed"])
         self.assertTrue(all("-k" in call for call in calls if call[0] == "dkms"))
@@ -105,11 +120,9 @@ class PairingRecoveryTests(unittest.TestCase):
                     new=AsyncMock(return_value={"fully_installed": False}),
                 ),
                 patch.object(
-                    main.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess(
-                        [], 0, stdout="new-kernel\n", stderr=""
-                    ),
+                    main.os,
+                    "uname",
+                    return_value=types.SimpleNamespace(release="new-kernel"),
                 ),
                 patch.object(main.decky, "emit", new=AsyncMock(), create=True) as emit,
             ):
@@ -136,6 +149,7 @@ class DongleRefreshTests(unittest.TestCase):
             patch.object(main, "DONGLE_PAIRING_GLOB", str(self.pairing)),
             patch.object(main, "XONE_DRIVER_BIND", str(self.bind), create=True),
             patch.object(main, "XONE_DRIVER_UNBIND", str(self.unbind), create=True),
+            patch.object(main.diagnostics, "command", return_value=(0, "")),
         ]
         for item in self.patches:
             item.start()
@@ -154,11 +168,48 @@ class DongleRefreshTests(unittest.TestCase):
         (device / f"{name}:1.0").mkdir()
         return device
 
+    def test_connect_never_detaches_a_returned_driver(self):
+        dongle = self.device("1-1")
+        interface = dongle / "1-1:1.0"
+        target = main.diagnostics.inventory(self.root)[0]
+        (interface / "driver").symlink_to(self.driver)
+        plugin = main.Plugin()
+        with patch.object(plugin, "_recovery_matches", return_value=True):
+            result = asyncio.run(plugin.refresh_dongle(target, True))
+        self.assertEqual(result["code"], "ADAPTER_CHANGED")
+        self.assertEqual(self.unbind.read_text(), "")
+        self.assertEqual(self.bind.read_text(), "")
+
+    def test_connect_rechecks_configuration_and_active_clients(self):
+        dongle = self.device("1-1")
+        interface = dongle / "1-1:1.0"
+        target = main.diagnostics.inventory(self.root)[0]
+        (dongle / "bConfigurationValue").write_text("1")
+        (dongle / "authorized").write_text("1")
+        (interface / "authorized").write_text("1")
+        for path, changed in [
+            (dongle / "bConfigurationValue", "2"),
+            (dongle / "authorized", "0"),
+            (interface / "authorized", "0"),
+            (interface / "active_clients", "Active clients: 1"),
+        ]:
+            path.write_text(changed)
+            result = asyncio.run(main.Plugin().refresh_dongle(target, True))
+            self.assertEqual(result["code"], "REFRESH_STOPPED")
+            path.write_text("1")
+        self.assertEqual(self.bind.read_text(), "")
+        self.assertEqual(self.unbind.read_text(), "")
+
     def test_only_matching_dongle_is_reprobed_and_driver_is_checked(self):
         dongle = self.device("1-1")
-        self.device("1-2", vendor="1234", product="5678")
+        self.device("1-2", vendor="28de", product="1142")
+        (dongle / "bConfigurationValue").write_text("1")
+        (dongle / "authorized").write_text("1")
+        (dongle / "1-1:1.0/authorized").write_text("1")
 
         async def driver_detected(_delay):
+            if (dongle / "1-1:1.0" / "driver").is_symlink():
+                return
             (dongle / "1-1:1.0" / "driver").symlink_to(
                 self.driver, target_is_directory=True
             )
@@ -167,9 +218,242 @@ class DongleRefreshTests(unittest.TestCase):
         with patch.object(
             main.asyncio, "sleep", new_callable=AsyncMock, side_effect=driver_detected
         ):
-            result = asyncio.run(main.Plugin().refresh_dongle())
+            target = main.diagnostics.inventory(self.root)[0]
+            result = asyncio.run(main.Plugin().refresh_dongle(target, True))
         self.assertTrue(result["success"])
+        self.assertEqual(result["code"], "DRIVER_BOUND_UNVERIFIED")
         self.assertEqual(self.bind.read_text(), "1-1:1.0")
+
+    def test_legacy_refresh_waits_for_late_firmware_failure_and_records_it(self):
+        # The real Deck's rebind returned in milliseconds, firmware failed 5.137 s later.
+        device = self.device("1-1.3", product="02e6")
+        interface = device / "1-1.3:1.0"
+        plugin = main.Plugin()
+        observed = []
+        plugin._diagnostic_recorder = Mock()
+        plugin._observe = AsyncMock()
+
+        async def delay(seconds):
+            observed.append(seconds)
+            if len(observed) == 1:
+                (interface / "driver").symlink_to(self.driver)
+                (interface / "pairing").write_text("0")
+
+        def journal(argv):
+            self.assertEqual(argv[0], "journalctl")
+            records = (
+                "[0.001] usb 1-1.3: new high-speed USB device number 4 using xhci_hcd\n"
+            )
+            if sum(observed) >= 6:
+                records += (
+                    f"[{main.time.monotonic():.6f}] xone-dongle 1-1.3:1.0: "
+                    "xone_dongle_fw_load: load firmware failed: -71"
+                )
+            return 0, records
+
+        with (
+            patch.object(main.asyncio, "sleep", side_effect=delay),
+            patch.object(main.diagnostics, "command", side_effect=journal),
+        ):
+            result = asyncio.run(plugin.refresh_dongle())
+        self.assertFalse(result["success"])
+        self.assertEqual(result["code"], "REFRESH_INIT_FAILED")
+        self.assertEqual(result["errno"], 71)
+        self.assertEqual(plugin._operation["stage"], "failed")
+        self.assertEqual(plugin._observe.await_args.args[-1]["code"], result["code"])
+        self.assertEqual(self.unbind.read_text(), "")
+        self.assertEqual(self.bind.read_text(), "1-1.3:1.0")
+
+    def test_init_state_pending_then_error_is_not_binding_success(self):
+        interface = self.device("1-1") / "1-1:1.0"
+        steps = iter(("pending", "error"))
+
+        async def delay(seconds):
+            if not (interface / "driver").is_symlink():
+                (interface / "driver").symlink_to(self.driver)
+                (interface / "pairing").write_text("0")
+            (interface / "init_state").write_text(next(steps))
+
+        with patch.object(main.asyncio, "sleep", side_effect=delay):
+            result = asyncio.run(main.Plugin().refresh_dongle())
+        self.assertEqual(result["code"], "REFRESH_INIT_FAILED")
+        self.assertFalse(result["success"])
+
+    def test_pending_initialization_stops_at_budget_with_unknown_outcome(self):
+        interface = self.device("1-1") / "1-1:1.0"
+        plugin = main.Plugin()
+
+        async def delay(seconds):
+            if not (interface / "driver").is_symlink():
+                (interface / "driver").symlink_to(self.driver)
+                (interface / "init_state").write_text("pending")
+
+        with patch.object(main.asyncio, "sleep", side_effect=delay) as sleep:
+            result = asyncio.run(plugin.refresh_dongle())
+        self.assertEqual(sleep.await_count, main.REFRESH_TIMEOUT_SECONDS)
+        self.assertEqual(result["code"], "REFRESH_UNCONFIRMED")
+        self.assertEqual(plugin._operation["stage"], "outcome_unknown")
+        self.assertEqual(self.unbind.read_text(), "")
+
+    def test_suspend_during_refresh_invalidates_verification(self):
+        interface = self.device("1-1") / "1-1:1.0"
+        with patch.object(main.runtime, "sleep_offset", return_value=0) as offset:
+
+            async def delay(seconds):
+                offset.return_value = 16
+                (interface / "driver").symlink_to(self.driver)
+                (interface / "pairing").write_text("0")
+
+            with patch.object(main.asyncio, "sleep", side_effect=delay):
+                result = asyncio.run(main.Plugin().refresh_dongle())
+        self.assertFalse(result["success"])
+        self.assertIn("sleep state changed", result["error"])
+        self.assertEqual(self.unbind.read_text(), "")
+
+    def test_refresh_refuses_wireless_clients_even_before_gip_registration(self):
+        interface = self.device("1-1") / "1-1:1.0"
+        (interface / "driver").symlink_to(self.driver)
+        pairing = interface / "pairing"
+        pairing.write_text("0")
+        plugin = main.Plugin()
+        plugin._record_pairing_error(OSError(errno.EPROTO, "protocol"), str(pairing))
+        for state in ("Active clients: 1\n", "unknown"):
+            (interface / "active_clients").write_text(state)
+            result = asyncio.run(plugin.refresh_dongle())
+            self.assertFalse(result["success"])
+            self.assertIn("wireless clients", result["error"])
+            self.assertEqual(self.unbind.read_text(), "")
+            self.assertEqual(self.bind.read_text(), "")
+
+    def test_wireless_idle_requires_an_empty_table_if_present(self):
+        count = "Active clients: 0"
+        idle = count + "\n" + "\n".join(f"[{i:02}]\t[{i+8:02}]" for i in range(8))
+        self.assertTrue(main._wireless_clients_idle(count))
+        self.assertTrue(main._wireless_clients_idle(idle))
+        for slot in range(16):
+            self.assertFalse(
+                main._wireless_clients_idle(
+                    idle.replace(f"[{slot:02}]", f"[{slot:02}]*")
+                )
+            )
+        for state in ("", idle[:-4], idle.replace("[15]", "[14]"), count + "\nunknown"):
+            self.assertFalse(main._wireless_clients_idle(state))
+
+    def test_refresh_rechecks_client_slots_during_association(self):
+        interface = self.device("1-1") / "1-1:1.0"
+        (interface / "driver").symlink_to(self.driver)
+        pairing = interface / "pairing"
+        pairing.write_text("0")
+        plugin = main.Plugin()
+        plugin._record_pairing_error(OSError(errno.EPROTO, "protocol"), str(pairing))
+        clients = interface / "active_clients"
+        idle = "Active clients: 0\n" + "".join(
+            f"[{i:02}]\t[{i+8:02}]\n" for i in range(8)
+        )
+        clients.write_text(idle)
+
+        def associate(*args):
+            clients.write_text(idle.replace("[15]", "[15]*"))
+            return 0
+
+        with patch.object(
+            main.runtime.RecoveryBudget, "reserve", side_effect=associate
+        ) as reserve:
+            result = asyncio.run(plugin.refresh_dongle())
+        reserve.assert_called_once()
+        self.assertFalse(result["success"])
+        self.assertIn("wireless clients", result["error"])
+        self.assertEqual(self.unbind.read_text(), "")
+        self.assertEqual(self.bind.read_text(), "")
+
+    def test_replacement_during_post_bind_log_check_is_not_accepted(self):
+        device = self.device("1-1")
+        interface = device / "1-1:1.0"
+
+        async def attach(seconds):
+            (interface / "driver").symlink_to(self.driver)
+            (interface / "pairing").write_text("0")
+            (interface / "init_state").write_text("ready")
+
+        def replace(argv):
+            (device / "devnum").write_text("7")
+            return 0, ""
+
+        with (
+            patch.object(main.asyncio, "sleep", side_effect=attach),
+            patch.object(main.diagnostics, "command", side_effect=replace),
+        ):
+            result = asyncio.run(main.Plugin().refresh_dongle())
+        self.assertFalse(result["success"])
+        self.assertIn("changed", result["error"])
+
+    def test_refresh_confirmation_cannot_be_reused_after_replug(self):
+        dongle = self.device("1-1")
+        selected = main.diagnostics.inventory(self.root)[0]
+        (dongle / "devnum").write_text("7")
+        result = asyncio.run(main.Plugin().refresh_dongle(selected))
+        self.assertEqual(result["code"], "ADAPTER_CHANGED")
+        self.assertEqual(self.bind.read_text(), "")
+        self.assertEqual(self.unbind.read_text(), "")
+
+    def test_pairing_refuses_two_adapters_without_writing_either(self):
+        attributes = []
+        for name in ("1-1", "1-2"):
+            iface = self.device(name) / f"{name}:1.0"
+            (iface / "driver").symlink_to(self.driver)
+            attributes.append(iface / "pairing")
+            attributes[-1].write_text("0")
+        with patch.object(
+            main, "DONGLE_PAIRING_GLOB", str(self.root / "*" / "*" / "pairing")
+        ):
+            result = asyncio.run(main.Plugin().enable_pairing())
+        self.assertFalse(result["success"])
+        self.assertEqual([attr.read_text() for attr in attributes], ["0", "0"])
+
+    def test_replacement_during_pairing_open_cannot_receive_write(self):
+        device = self.device("1-1")
+        interface = device / "1-1:1.0"
+        (interface / "driver").symlink_to(self.driver)
+        pairing = interface / "pairing"
+        pairing.write_text("0")
+        original = open
+
+        def replace_on_open(path, *args, **kwargs):
+            handle = original(path, *args, **kwargs)
+            if path == str(pairing):
+                (device / "devnum").write_text("5")
+            return handle
+
+        with (
+            patch.object(main, "DONGLE_PAIRING_GLOB", str(pairing)),
+            patch("builtins.open", side_effect=replace_on_open),
+        ):
+            result = asyncio.run(main.Plugin().enable_pairing())
+        self.assertFalse(result["success"])
+        self.assertEqual(pairing.read_text(), "0")
+
+    def test_recovery_refuses_bound_and_unresolved_gip_clients(self):
+        device = self.device("1-1")
+        interface = device / "1-1:1.0"
+        (interface / "driver").symlink_to(self.driver)
+        client = interface / "gip0" / "gip0.0"
+        client.mkdir(parents=True)
+        plugin = main.Plugin()
+        self.assertTrue(
+            plugin._record_pairing_error(
+                OSError(errno.EPROTO, "protocol"), str(interface / "pairing")
+            )
+        )
+        gamepad = self.root / "xone-gip-gamepad"
+        gamepad.mkdir()
+        for bound in (False, True):
+            if bound:
+                (client / "driver").symlink_to(gamepad)
+            result = asyncio.run(plugin.refresh_dongle())
+            self.assertFalse(result["success"])
+            self.assertIn("GIP client", result["error"])
+            self.assertEqual(self.unbind.read_text(), "")
+            self.assertEqual(self.bind.read_text(), "")
 
     def test_absent_multiple_or_already_detected_adapters_are_not_reprobed(self):
         absent = asyncio.run(main.Plugin().refresh_dongle())
@@ -243,6 +527,7 @@ class DongleRefreshTests(unittest.TestCase):
     ):
         device = self.device("1-1")
         interface = device / "1-1:1.0"
+        (interface / "driver").symlink_to(self.driver, target_is_directory=True)
         pairing = interface / "pairing"
         pairing.write_text("0")
         plugin = main.Plugin()
@@ -276,6 +561,31 @@ class DongleRefreshTests(unittest.TestCase):
             )
             self.assertTrue(asyncio.run(plugin.enable_pairing())["success"])
             self.assertNotIn("error", asyncio.run(plugin.get_pairing_status()))
+
+    def test_pairing_respects_optional_driver_init_state_at_write_time(self):
+        interface = self.device("1-1") / "1-1:1.0"
+        (interface / "driver").symlink_to(self.driver, target_is_directory=True)
+        pairing = interface / "pairing"
+        pairing.write_text("0")
+        state = interface / "init_state"
+        plugin = main.Plugin()
+        with patch.object(main, "DONGLE_PAIRING_GLOB", str(pairing)):
+            for value in ("pending", "stopping", "error", "unexpected", "x" * 257):
+                state.write_text(value)
+                status = asyncio.run(plugin.get_pairing_status())
+                self.assertFalse(status["available"])
+                result = asyncio.run(plugin.enable_pairing())
+                self.assertFalse(result["success"])
+                self.assertFalse(result["recovery_available"])
+                self.assertEqual(pairing.read_text(), "0")
+            state.write_text("ready")
+            self.assertTrue(asyncio.run(plugin.get_pairing_status())["available"])
+            state.write_text("error")
+            self.assertFalse(asyncio.run(plugin.enable_pairing())["success"])
+            self.assertEqual(pairing.read_text(), "0")
+            state.write_text("ready")
+            self.assertTrue(asyncio.run(plugin.enable_pairing())["success"])
+            self.assertEqual(pairing.read_text(), "1")
 
     def test_recovery_rebinds_only_failed_xone_interface(self):
         device = self.device("1-1")
@@ -334,8 +644,10 @@ class DongleRefreshTests(unittest.TestCase):
             self.assertTrue(
                 asyncio.run(plugin.get_pairing_status())["recovery_available"]
             )
-            result = asyncio.run(plugin.refresh_dongle())
+            with patch.object(main.asyncio, "sleep", new_callable=AsyncMock):
+                result = asyncio.run(plugin.refresh_dongle())
             status_after_refresh = asyncio.run(plugin.get_pairing_status())
+        self.assertEqual(plugin._operation["stage"], "waiting_for_operator")
         self.assertTrue(result["success"])
         self.assertIn("Unplug and reconnect", status_after_refresh["error"])
         self.assertEqual(
@@ -353,6 +665,20 @@ class DongleRefreshTests(unittest.TestCase):
             result = asyncio.run(main.Plugin().refresh_dongle())
         self.assertFalse(result["success"])
         self.assertEqual(self.unbind.read_text(), "")
+
+    def test_unbind_write_without_observed_disconnect_is_inconclusive(self):
+        device = self.device("1-1")
+        interface = device / "1-1:1.0"
+        (interface / "driver").symlink_to(self.driver)
+        pairing = interface / "pairing"
+        pairing.write_text("0")
+        plugin = main.Plugin()
+        plugin._record_pairing_error(OSError(errno.EPROTO, "protocol"), str(pairing))
+        with patch.object(main, "DONGLE_PAIRING_GLOB", str(pairing)):
+            result = asyncio.run(plugin.refresh_dongle())
+        self.assertFalse(result["success"])
+        self.assertIn("verify", result["error"])
+        self.assertEqual(self.bind.read_text(), "")
 
     def test_replaced_adapter_is_not_rebound_after_old_protocol_error(self):
         device = self.device("1-1")
@@ -479,6 +805,8 @@ class DongleRefreshTests(unittest.TestCase):
             async def delay(_seconds):
                 started.set()
                 await release.wait()
+                if (dongle / "1-1:1.0" / "driver").is_symlink():
+                    return
                 (dongle / "1-1:1.0" / "driver").symlink_to(
                     self.driver, target_is_directory=True
                 )
@@ -523,149 +851,30 @@ class DongleRefreshTests(unittest.TestCase):
         self.assertEqual(attempts, 35)
 
 
-class InstallerRecoveryTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        bash = shutil.which("bash")
-        if os.name == "nt":
-            git_bash = (
-                Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-                / "Git"
-                / "bin"
-                / "bash.exe"
-            )
-            if git_bash.exists():
-                bash = str(git_bash)
-        if not bash:
-            raise unittest.SkipTest("bash is unavailable")
-        cls.bash = bash
-        installer = (
-            Path(__file__).resolve().parents[1] / "defaults" / "scripts" / "install.sh"
-        )
-        script = installer.read_text()
-        cls.script = script.rsplit('main "$@"', 1)[0].replace(
-            "/etc/modules-load.d", "$TEST_MODULES_DIR"
-        )
-        cls.script = cls.script.replace(
-            "/usr/src/xpad-noone-$XPAD_NOONE_VERSION",
-            "$XONE_TEST_DIR/src/xpad-noone-$XPAD_NOONE_VERSION",
-        )
+class DriverStatusTests(unittest.TestCase):
+    def test_installed_requires_unambiguous_current_kernel_and_module(self):
+        kernel = os.uname().release
+        good = f"xone/unknown, {kernel}, x86_64: installed"
+        for value in (
+            good,
+            good.replace("installed", "not installed"),
+            good + "\n" + good,
+            good.replace(kernel, "other"),
+            good.replace("xone/", "unrelated/"),
+        ):
 
-    def run_script(self, commands, temp):
-        env = os.environ.copy()
-        env["XONE_TEST_DIR"] = str(temp)
-        setup = """
-if command -v cygpath >/dev/null 2>&1; then
-    XONE_TEST_DIR=$(cygpath -u "$XONE_TEST_DIR")
-fi
-TEST_MODULES_DIR="$XONE_TEST_DIR/modules"
-XONE_LOCAL_REPO="$XONE_TEST_DIR/repo"
-XPAD_NOONE_LOCAL_REPO="$XONE_TEST_DIR/xpad-repo"
-"""
-        harness = temp / "installer-test.sh"
-        harness.write_text(self.script + setup + commands)
-        return subprocess.run(
-            [self.bash, str(harness)],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
+            async def read(args, **kwargs):
+                text = (
+                    value
+                    if "xone" in args
+                    else good.replace("xone/unknown", "xpad-noone/1.0")
+                )
+                return subprocess.CompletedProcess(args, 0, text, "")
 
-    def test_existing_driver_still_checks_missing_firmware(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            firmware = root / "repo" / "install" / "firmware.sh"
-            firmware.parent.mkdir(parents=True)
-            firmware.write_text("#!/bin/bash\necho firmware-checked\n")
-            firmware.chmod(0o755)
-            result = self.run_script(
-                'dkms() { echo "xone, 1, kernel: installed"; }\ninstall_xone\n', root
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("firmware-checked", result.stdout)
-
-    def test_autoload_configuration_is_written_when_modules_already_loaded(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            modules = root / "modules"
-            modules.mkdir()
-            result = self.run_script(
-                'lsmod() { printf "xone_dongle\\nxpad_noone\\n"; }\nload_modules\n',
-                root,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(
-                (modules / "xone-dongle.conf").read_text().strip(), "xone-dongle"
-            )
-            self.assertEqual(
-                (modules / "xpad-noone.conf").read_text().strip(), "xpad-noone"
-            )
-
-    def test_module_load_failure_is_not_reported_as_success(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "modules").mkdir()
-            result = self.run_script(
-                "lsmod() { return 0; }\nmodprobe() { return 1; }\nload_modules\n", root
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Failed to load", result.stderr)
-
-    def test_retry_uses_existing_xpad_source_without_nesting_it(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            source = root / "src" / "xpad-noone-1.0"
-            source.mkdir(parents=True)
-            (root / "xpad-repo").mkdir()
-            result = self.run_script(
-                'dkms() { if [ "$1" = status ]; then return 0; fi; }\n'
-                "modprobe() { return 0; }\ninstall_xpad_noone\n",
-                root,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse((source / "xpad-repo").exists())
-
-    def test_keyring_population_failure_is_not_ignored(self):
-        with tempfile.TemporaryDirectory() as temp:
-            result = self.run_script(
-                'pacman-key() { if [ "$1" = "--populate" ]; then echo "gpg failure" >&2; return 1; fi; }\ninit_pacman\n',
-                Path(temp),
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("gpg failure", result.stderr)
-
-    def test_kernel_upgrade_preserves_pacman_error(self):
-        with tempfile.TemporaryDirectory() as temp:
-            result = self.run_script(
-                "running_kernel_pkg() { echo linux-neptune-1; }\n"
-                'pacman() { if [ "$1" = "-S" ]; then echo "gpg failure" >&2; return 1; fi; }\n'
-                'check_kernel_header_mismatch "Your kernel headers for kernel test cannot be found"\n',
-                Path(temp),
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("gpg failure", result.stderr)
-
-    def test_reboot_required_stops_install_and_restores_readonly(self):
-        with tempfile.TemporaryDirectory() as temp:
-            result = self.run_script(
-                "check_readonly_state() { :; }\n"
-                "disable_readonly() { :; }\n"
-                "restore_readonly() { echo readonly-restored; }\n"
-                "init_pacman() { :; }\n"
-                "fix_fakeroot_conf() { :; }\n"
-                "install_linux_headers() { :; }\n"
-                "install_packages() { :; }\n"
-                "setup_xone_repo() { :; }\n"
-                "setup_xpad_noone_repo() { :; }\n"
-                "install_xone() { echo REBOOT_REQUIRED; return 100; }\n"
-                "install_xpad_noone() { echo unexpected-install; }\n"
-                "main\n",
-                Path(temp),
-            )
-        self.assertEqual(result.returncode, 100)
-        self.assertIn("REBOOT_REQUIRED", result.stdout)
-        self.assertIn("readonly-restored", result.stdout)
-        self.assertNotIn("unexpected-install", result.stdout)
+            with self.subTest(value=value), patch.object(main.runtime, "run", read):
+                result = asyncio.run(main.Plugin().get_install_status())
+                self.assertEqual(result["fully_installed"], value == good)
+                self.assertEqual("error" in result, value != good)
 
 
 if __name__ == "__main__":

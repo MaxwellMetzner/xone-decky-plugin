@@ -1,0 +1,889 @@
+"""SteamOS driver maintenance. Called only by the explicit maintenance actions."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+
+# Keep the archive digest separate from the normalized DKMS build input digest.
+# Changing either pin requires a new upstream review and desktop build.
+# Only the isolated release builder changes this literal. Never take a
+# repository, revision or driver choice from the UI or a settings file.
+EXPERIMENTAL_XONE = False
+FORK = (
+    "MaxwellMetzner",
+    "530281fff8687cd42bf3e15ba948e2c81c33e256",
+    "c171bc2319fc7aaf557621b88f4002d91b18c95b4e717f5f07a44bacaec424f8",
+)
+PINS = {
+    "xone": (
+        FORK
+        if EXPERIMENTAL_XONE
+        else (
+            "dlundqvist",
+            "80d3cfa58ecef6324110281f17b01abd40393601",
+            "a5635668b18acf0d890207fab47f7b780fd385c5bb1e41e906a82359ee9f0d81",
+        )
+    ),
+    "xpad-noone": (
+        "forkymcforkface",
+        "bc5faaaa72e01129fd10cbb42e8a996d46d2fa8a",
+        "e6ec1ace74fa278a3a77cc1bfa80c673d048a209cdb692d90e75c902caffdcf3",
+    ),
+}
+VERSIONS = {"xone": PINS["xone"][1][:12], "xpad-noone": "1.0"}
+BUILD_HASHES = {
+    (
+        "xone",
+        "530281fff868",
+    ): "2f5883bbf78d0cd4b743b566c09188395f346ee6bfa885339a4499a84fbe9fef",
+    (
+        "xone",
+        "80d3cfa58ece",
+    ): "3be90c6762812de596df7a4f3aa54e780be25b2ce60ef41a8c745084642c57ff",
+    (
+        "xone",
+        "unknown",
+    ): "e9cebe7dd9eead00cda80911b8f1fd172a9c1770f5b10ae22e8fdf355ad15c11",
+    (
+        "xpad-noone",
+        "1.0",
+    ): "f77de229fc23c12a9c85e4366c6b03030779d6a8fb472ca0e5a52dc7f971422e",
+}
+CAB_HASHES = {
+    "02e6": "d89a72e8dc10b7c4f16d5c887fe7f54c34c22005ac1f360704d5d9462258ef32",
+    "02fe": "65736a84ff4036645b8f8ec602bed91ab6353019c9cb3233decab9feec0f6f04",
+    "02f9": "90dd91fb67460d387407fd8109c0e7d0f18f4b659be0f62db858a1849ead2ee0",
+    "091e": "5a8fbad9521e58cc697a8734720ca497673098022d61d91a88be433002ccd8f2",
+}
+FIRMWARE = {
+    "02e6": (
+        "00U",
+        "d",
+        "03",
+        "2ea9591b-f751-442c-80ce-8f4692cdc67b_6b555a3a288153cf04aec6e03cba360afe2fce34",
+        "080ce4091e53a4ef3e5fe29939f51fd91f46d6a88be6d67eb6e99a5723b3a223",
+    ),
+    "02fe": (
+        "00U",
+        "c",
+        "07",
+        "1cd6a87c-623f-4407-a52d-c31be49e925c_e19f60808bdcbfbd3c3df6be3e71ffc52e43261e",
+        "48084d9fa53b9bb04358f3bb127b7495dc8f7bb0b3ca1437bd24ef2b6eabdf66",
+    ),
+    "02f9": (
+        "CL",
+        "c",
+        "06",
+        "1dbd7cb4-53bc-4857-a5b0-5955c8acaf71_9081931e7d664429a93ffda0db41b7545b7ac257",
+        "0023a7bae02974834500c665a281e25b1ba52c9226c84989f9084fa5ce591d9b",
+    ),
+    "091e": (
+        "BR",
+        "d",
+        "08",
+        "aeff215c-3bc4-4d36-a3ea-e14bfa8fa9d2_e58550c4f74a27e51e5cb6868b10ff633fa77164",
+        "e2710daf81e7b36d35985348f68a81d18bc537a2b0c508ffdfde6ac3eae1bad7",
+    ),
+}
+CONFIG = {
+    "etc/modules-load.d/xone-dongle.conf": b"xone-dongle\n",
+    "etc/modules-load.d/xpad-noone.conf": b"xpad-noone\n",
+    "etc/modprobe.d/xone-blacklist.conf": b"blacklist xpad\nblacklist mt76x2u\n",
+}
+MODULES = (
+    "xone_gip_gamepad",
+    "xone_gip_headset",
+    "xone_gip_chatpad",
+    "xone_gip_madcatz_strat",
+    "xone_gip_madcatz_glam",
+    "xone_gip_pdp_jaguar",
+    "xone_wired",
+    "xone_dongle",
+    "xone_gip",
+    "xpad_noone",
+)
+LIMIT = 16 * 1024 * 1024
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def command(*args):
+    result = subprocess.run(args, stdout=subprocess.PIPE, text=True, umask=0o022)
+    # holo-readonly uses shell predicate semantics for status on SteamOS.
+    if (
+        args == ("steamos-readonly", "status")
+        and result.returncode == 1
+        and result.stdout.strip() == "disabled"
+    ):
+        return "disabled"
+    if result.returncode:
+        print(result.stdout[-4096:], file=sys.stderr)
+        result.check_returncode()
+    return result.stdout.strip()
+
+
+def download(url, path):
+    command(
+        "curl",
+        "-q",
+        "--proto",
+        "=https",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "60",
+        "--max-filesize",
+        str(LIMIT),
+        "--output",
+        str(path),
+        url,
+    )
+    require(path.stat().st_size <= LIMIT, "Download too large")
+
+
+def build_input(path):
+    return path in ("Makefile", "Kbuild", "dkms.conf") or path.endswith((".c", ".h"))
+
+
+def extract_source(name, archive, target):
+    _, rev, digest = PINS[name]
+    require(
+        archive.stat().st_size <= LIMIT and sha(archive.read_bytes()) == digest,
+        f"{name} source archive digest mismatch",
+    )
+    target.mkdir()
+    total = 0
+    with tarfile.open(archive, "r:gz") as stream:
+        for entry in stream:
+            if entry.isdir():
+                continue
+            prefix, _, rel = entry.name.partition("/")
+            require(
+                entry.isfile()
+                and prefix == f"{name}-{rev}"
+                and rel
+                and not Path(rel).is_absolute()
+                and ".." not in Path(rel).parts,
+                "Unexpected source archive entry",
+            )
+            # Keep userspace test sources out of the production DKMS tree.
+            if name == "xone" and rel.startswith("tests/"):
+                continue
+            if not build_input(rel):
+                continue
+            total += entry.size
+            require(total <= LIMIT, "Oversized build inputs")
+            path = target / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = stream.extractfile(entry).read()
+            with path.open("xb") as dest:
+                dest.write(data.replace(b"#VERSION#", VERSIONS[name].encode()))
+    verify_source(target, name, VERSIONS[name])
+
+
+def trusted(path, directory=False):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    require(
+        kind(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+        f"Unsafe ownership or mode on {path}",
+    )
+
+
+def verify_source(path, name, version):
+    trusted(path, True)
+    hashes = {}
+    for child in path.rglob("*"):
+        rel = str(child.relative_to(path))
+        if child.is_dir():
+            trusted(child, True)
+        else:
+            trusted(child)
+            require(
+                child.name not in ("GNUmakefile", "makefile"), "Unexpected makefile"
+            )
+            if not build_input(rel):
+                continue
+            require(child.stat().st_size <= LIMIT, "Oversized driver input")
+            hashes[rel] = sha(child.read_bytes())
+    require(
+        sha(json.dumps(hashes, sort_keys=True).encode())
+        == BUILD_HASHES.get((name, version)),
+        f"Unrecognized {name}/{version} build inputs. Existing sources preserved.",
+    )
+
+
+def publish(path, data):
+    """Publish a complete new file without ever replacing an existing entry."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+            os.fsync(f.fileno())
+            os.link(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def save(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_state(path):
+    if not os.path.lexists(path):
+        return {}
+    trusted(path)
+    require(path.stat().st_size < 16384, "Oversized maintenance record")
+    data = json.loads(path.read_bytes())
+    require(isinstance(data, dict) and data, "Invalid maintenance record")
+    return data
+
+
+class Maintenance:
+    def __init__(self, root=Path("/"), run=command, fetch=download):
+        self.root = root
+        self.run = run
+        self.fetch = fetch
+        self.kernel = os.uname().release
+        self.modules = root / "usr/lib/modules" / self.kernel
+        self.state = root / "var/lib/xone-decky-maintenance"
+        self.journal = self.state / "operation.json"
+        self.ownership = self.state / "config.json"
+        self.record = {}
+
+    def phase(self, stage):
+        self.record.update(stage=stage, updated=int(time.time()))
+        save(self.journal, self.record)
+        print(f"[{stage}] kernel {self.kernel}", flush=True)
+
+    def headers_match(self):
+        build = self.modules / "build"
+        release = build / "include/config/kernel.release"
+        return (
+            (build / "Makefile").is_file()
+            and (build / "Module.symvers").is_file()
+            and release.is_file()
+            and release.read_text().strip() == self.kernel
+        )
+
+    def package_plan(self):
+        targets = []
+        if not self.headers_match():
+            base = self.modules / "pkgbase"
+            package = base.read_text().strip()
+            require(
+                re.fullmatch(r"linux-[a-zA-Z0-9.+_-]+", package)
+                and self.run("pacman", "-Qoq", "--", str(base)) == package,
+                "Cannot identify the package owning the running kernel",
+            )
+            owner, version = self.run("pacman", "-Q", "--", package).split()
+            require(owner == package, "Kernel package identity mismatch")
+            targets.append(f"{package}-headers={version}")
+        installed = set(self.run("pacman", "-Qq").splitlines())
+        require(installed, "Cannot read installed packages")
+        required = {"gcc", "dkms", "make"}
+        targets.extend(sorted(required - installed))
+        if targets:
+            try:
+                rows = self.run(
+                    "pacman", "-Sp", "--print-format", "%n %v", "--", *targets
+                )
+            except subprocess.CalledProcessError as error:
+                raise ValueError(
+                    f"Package resolution failed for {', '.join(targets)}. Review SteamOS packages separately."
+                ) from error
+            resolved = {}
+            for row in rows.splitlines():
+                name, version = row.split()
+                require(
+                    not name.startswith("linux") or f"{name}={version}" in targets,
+                    f"Refusing unplanned kernel package {name}",
+                )
+                resolved[name] = version
+            for target in targets:
+                name, _, version = target.partition("=")
+                require(
+                    name in resolved and (not version or resolved[name] == version),
+                    f"Cannot resolve exact package {target}",
+                )
+        return targets
+
+    def versions(self, name):
+        rows = self.run("dkms", "status", "-m", name)
+        found = {}
+        for row in rows.splitlines():
+            match = re.fullmatch(
+                rf"{re.escape(name)}/([^, ]+), ([^, ]+), x86_64: (installed|built)", row
+            )
+            require(
+                match and (name, match[1]) in BUILD_HASHES,
+                f"Unrecognized or partial DKMS status for {name}. Inspect before retrying.",
+            )
+            require(match[2] not in found, f"Ambiguous {name} registration")
+            found[match[2]] = (match[1], match[3])
+        require(len({v for v, _ in found.values()}) <= 1, f"Multiple {name} versions")
+        return found
+
+    def source(self, name, version):
+        return self.root / "usr/src" / f"{name}-{version}"
+
+    def check_registration(self, name, version):
+        src = self.source(name, version)
+        verify_source(src, name, version)
+        link = self.root / "var/lib/dkms" / name / version / "source"
+        trusted(link.parent, True)
+        require(
+            link.is_symlink() and link.resolve(strict=True) == src.resolve(strict=True),
+            f"Unexpected DKMS source for {name}",
+        )
+
+    def firmware(self, pid):
+        return self.root / "usr/lib/firmware" / f"xone_dongle_{pid}.bin"
+
+    def verify_firmware(self, pid):
+        path = self.firmware(pid)
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+            require(
+                not info.st_mode & 0o022,
+                f"Unsafe ownership or mode on {path.name}. Permissions "
+                f"{stat.S_IMODE(info.st_mode):04o} allow writes by other users. "
+                "Review the file permissions and checksum before repair.",
+            )
+        trusted(path)
+        require(
+            path.stat().st_size <= LIMIT
+            and sha(path.read_bytes()) == FIRMWARE[pid][-1],
+            f"Firmware digest mismatch for {pid}. Existing file preserved.",
+        )
+
+    def stage_firmware(self, pid, work):
+        file_id, branch, month, cab, expected = FIRMWARE[pid]
+        url = f"https://catalog.s.download.windowsupdate.com/{branch}/msdownload/update/driver/drvs/2017/{month}/{cab}.cab"
+        bundle = work / f"{pid}.cab"
+        self.fetch(url, bundle)
+        require(
+            bundle.stat().st_size <= LIMIT
+            and sha(bundle.read_bytes()) == CAB_HASHES[pid],
+            f"Firmware cabinet digest mismatch for {pid}",
+        )
+        target = work / f"{pid}.bin"
+        with target.open("xb") as dest:
+            subprocess.run(
+                ["bsdtar", "-xOf", str(bundle), f"FW_ACC_{file_id}.bin"],
+                stdout=dest,
+                check=True,
+                timeout=30,
+            )
+        require(
+            target.stat().st_size <= LIMIT and sha(target.read_bytes()) == expected,
+            f"Downloaded firmware digest mismatch for {pid}",
+        )
+
+    def config(self, remove=False, check=False):
+        owned = read_state(self.ownership)
+        for rel, data in CONFIG.items():
+            path = self.root / rel
+            trusted(path.parent, True)
+            if os.path.lexists(path):
+                trusted(path)
+                st = path.stat()
+                same = st.st_size == len(data) and path.read_bytes() == data
+                if remove:
+                    if (
+                        rel in owned
+                        and same
+                        and owned[rel]
+                        == [st.st_dev, st.st_ino, st.st_ctime_ns, sha(data)]
+                    ):
+                        if not check:
+                            path.unlink()
+                            require(
+                                not os.path.lexists(path), f"Failed to remove {rel}"
+                            )
+                    else:
+                        if not check:
+                            print(f"Preserved existing or edited {rel}")
+                else:
+                    require(same, f"Configuration conflict. Preserved {rel}")
+            elif not remove and not check:
+                publish(path, data)
+                st = path.stat()
+                owned[rel] = [st.st_dev, st.st_ino, st.st_ctime_ns, sha(data)]
+                save(self.ownership, owned)
+        if remove and not check:
+            self.ownership.unlink(missing_ok=True)
+
+    def protection(self):
+        status = self.run("steamos-readonly", "status")
+        require(
+            status in ("enabled", "disabled"),
+            "Unknown SteamOS filesystem protection state",
+        )
+        return status
+
+    def loaded(self, mod):
+        return (self.root / "sys/module" / mod).exists()
+
+    def module_files(self, mod):
+        stem = "xpad-noone" if mod == "xpad_noone" else mod
+        return list((self.modules / "updates/dkms").glob(stem + ".ko*"))
+
+    def check_loaded(self, mod):
+        version_path = self.root / "sys/module" / mod / "srcversion"
+        disk = self.run("modinfo", "-k", self.kernel, "-F", "srcversion", mod)
+        require(
+            disk
+            and version_path.is_file()
+            and version_path.read_text().strip() == disk,
+            f"Loaded {mod} differs from disk or has no source version",
+        )
+
+    def check_modules(self, name, installed, version=None):
+        for mod in MODULES:
+            if (name == "xpad-noone") != (mod == "xpad_noone"):
+                continue
+            files = self.module_files(mod)
+            if not installed:
+                require(
+                    not self.loaded(mod) and not files,
+                    f"Unexpected remaining module {mod}",
+                )
+                continue
+            require(len(files) == 1, f"Expected one DKMS module file for {mod}")
+            trusted(files[0])
+            filename = Path(self.run("modinfo", "-k", self.kernel, "-n", mod))
+            require(
+                filename.is_absolute() and filename.samefile(files[0]),
+                f"Unexpected module path for {mod}",
+            )
+            vermagic = self.run("modinfo", "-k", self.kernel, "-F", "vermagic", mod)
+            require(
+                vermagic.startswith(self.kernel + " "), f"Kernel mismatch for {mod}"
+            )
+            if name == "xone":
+                require(
+                    self.run("modinfo", "-k", self.kernel, "-F", "version", mod)
+                    == version,
+                    f"DKMS and module versions differ for {mod}",
+                )
+            if self.loaded(mod):
+                self.check_loaded(mod)
+
+    def registrations(self, remove):
+        versions = {}
+        ready = []
+        for name in PINS:
+            dkms_dir = self.root / "var/lib/dkms" / name
+            if os.path.lexists(dkms_dir):
+                trusted(dkms_dir, True)
+            require(
+                not any((self.root / "etc/dkms").glob(name + "*.conf")),
+                f"Review DKMS overrides for {name}",
+            )
+            rows = self.versions(name)
+            if remove:
+                require(
+                    set(rows) == {self.kernel},
+                    f"Removal requires only the running kernel for {name}",
+                )
+            if rows:
+                version = next(iter(rows.values()))[0]
+                self.check_registration(name, version)
+            else:
+                version = VERSIONS[name]
+                src = self.source(name, version)
+                if os.path.lexists(src):
+                    verify_source(src, name, version)
+                require(
+                    not os.path.lexists(dkms_dir) or not any(dkms_dir.iterdir()),
+                    f"Unreported DKMS state for {name}",
+                )
+            versions[name] = version
+            if self.kernel in rows:
+                require(
+                    rows[self.kernel][1] == "installed", f"Partial {name} installation"
+                )
+                ready.append(name)
+            self.check_modules(name, name in ready, version)
+        return versions, ready
+
+    def check_tools(self, *tools):
+        for tool in tools:
+            require(shutil.which(tool), f"Missing maintenance tool {tool}")
+
+    def inspect(self):
+        """Read independent observations even if a previous action stopped midway."""
+        trusted(self.root / "var/lib", True)
+        if os.path.lexists(self.state):
+            trusted(self.state, True)
+
+        def observe(check):
+            try:
+                return check()
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                return {"error": str(error)}
+
+        def digest(path):
+            if not os.path.lexists(path):
+                return None
+            trusted(path)
+            require(path.stat().st_size <= LIMIT, "File too large")
+            return sha(path.read_bytes())
+
+        return dict(
+            kernel=self.kernel,
+            protection=observe(self.protection),
+            operation=observe(lambda: read_state(self.journal)),
+            ownership=observe(lambda: read_state(self.ownership)),
+            registrations={name: observe(lambda: self.versions(name)) for name in PINS},
+            modules={
+                mod: dict(
+                    loaded=self.loaded(mod),
+                    files=[p.name for p in self.module_files(mod)],
+                )
+                for mod in MODULES
+            },
+            configuration={
+                rel: observe(lambda: digest(self.root / rel)) for rel in CONFIG
+            },
+            firmware={
+                pid: observe(lambda: digest(self.firmware(pid))) for pid in FIRMWARE
+            },
+            binding=observe(self.binding),
+        )
+
+    def verify(self):
+        """Check the installation without staging, loading or repairing anything."""
+        trusted(self.root / "var/lib", True)
+        if os.path.lexists(self.state):
+            trusted(self.state, True)
+        previous = read_state(self.journal)
+        require(
+            not previous
+            or (previous.get("schema") == 1 and previous.get("stage") == "complete"),
+            "Inspect interrupted maintenance before continuing.",
+        )
+        trusted(self.root / "usr/src", True)
+        trusted(self.root / "var/lib/dkms", True)
+        versions, ready = self.registrations(False)
+        require(len(ready) == len(PINS), "Drivers incomplete for the running kernel.")
+        trusted(self.root / "usr/lib/firmware", True)
+        for pid in FIRMWARE:
+            self.verify_firmware(pid)
+        self.config(check=True)
+        require(
+            all((self.root / rel).is_file() for rel in CONFIG),
+            "Missing autoload or blacklist configuration.",
+        )
+        version = versions["xone"]
+        label = "experimental" if version == FORK[1][:12] else "upstream"
+        return f"Driver files, firmware and configuration passed checks for this kernel. Installed xone: {label} ({version})."
+
+    def preflight(self, remove):
+        trusted(self.root / "var/lib", True)
+        if os.path.lexists(self.state):
+            trusted(self.state, True)
+        previous = read_state(self.journal)
+        require(
+            not previous
+            or (previous.get("schema") == 1 and previous.get("stage") == "complete"),
+            f"Inspect incomplete maintenance at {self.journal} before retrying",
+        )
+        self.check_tools("steamos-readonly", "modinfo", "modprobe", "pacman")
+        readonly = self.protection()
+        require(
+            self.modules.is_dir() and os.uname().machine == "x86_64",
+            "Unsupported running kernel",
+        )
+        if remove:
+            self.check_tools("rmmod")
+        require(
+            not (self.root / "var/lib/pacman/db.lck").exists(), "Package manager busy"
+        )
+        if not remove:
+            # Never initialize keyrings or start package transactions as a side effect.
+            targets = self.package_plan()
+            require(
+                not targets,
+                f"Review required packages separately before installation: {', '.join(targets)}",
+            )
+            self.check_tools("gcc", "make")
+            for conflict in ("xpad", "mt76x2u"):
+                require(
+                    not self.loaded(conflict),
+                    f"{conflict} is active. Refusing to unload it.",
+                )
+            require(
+                not os.path.lexists(self.root / "etc/modules-load.d/xpad.conf"),
+                "Preserved conflicting xpad.conf",
+            )
+            trusted(self.root / "usr/lib/firmware", True)
+        self.check_tools("dkms")
+        trusted(self.root / "usr/src", True)
+        if os.path.lexists(self.root / "var/lib/dkms"):
+            trusted(self.root / "var/lib/dkms", True)
+        versions, ready = self.registrations(remove)
+        if not remove:
+            # Repair reuses registrations. Refuse to claim a different
+            # variant was installed or to replace a working driver.
+            actual_fork = versions["xone"] == FORK[1][:12]
+            require(
+                actual_fork == EXPERIMENTAL_XONE,
+                "Installed xone differs from this package. No automatic driver switch. Keep the current driver or use a clean test installation.",
+            )
+        self.config(remove=remove, check=True)
+        missing = []
+        if not remove:
+            for pid in FIRMWARE:
+                if os.path.lexists(self.firmware(pid)):
+                    self.verify_firmware(pid)
+                else:
+                    missing.append(pid)
+            if missing:
+                self.check_tools("bsdtar", "curl")
+            if any(not self.source(n, v).exists() for n, v in versions.items()):
+                self.check_tools("curl")
+        # SteamOS has a small, separate /var. The measured xone build used
+        # 18 MiB, xpad-noone 2 MiB. Recheck after downloads before DKMS.
+        for base, build_minimum in (("usr/src", 256), ("var/lib", 96)):
+            minimum = build_minimum if len(ready) != len(PINS) else 32
+            require(
+                shutil.disk_usage(self.root / base).free >= minimum * 1024**2,
+                f"Need at least {minimum} MiB available on /{base}",
+            )
+        return dict(
+            readonly=readonly,
+            versions=versions,
+            installed=ready,
+            missing_firmware=missing,
+        )
+
+    def stage(self, plan, work):
+        for name, version in plan["versions"].items():
+            if not self.source(name, version).exists():
+                owner, rev, _ = PINS[name]
+                archive = work / f"{name}.tar.gz"
+                self.fetch(
+                    f"https://codeload.github.com/{owner}/{name}/tar.gz/{rev}", archive
+                )
+                extract_source(name, archive, work / name)
+        for pid in plan["missing_firmware"]:
+            self.stage_firmware(pid, work)
+
+    def install(self, plan, work):
+        self.phase("firmware")
+        for pid in plan["missing_firmware"]:
+            publish(self.firmware(pid), (work / f"{pid}.bin").read_bytes())
+        for pid in FIRMWARE:
+            self.verify_firmware(pid)
+        for name, version in plan["versions"].items():
+            if name in plan["installed"]:
+                continue
+            self.phase(f"install-{name}")
+            src = self.source(name, version)
+            if (work / name).exists():
+                with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
+                    tree = Path(tmp) / name
+                    shutil.copytree(work / name, tree)
+                    verify_source(tree, name, version)
+                    require(not os.path.lexists(src), f"Source path changed for {name}")
+                    tree.rename(src)
+            verify_source(src, name, version)
+            self.run("dkms", "install", "-m", name, "-v", version, "-k", self.kernel)
+        self.phase("verify-install")
+        versions, ready = self.registrations(False)
+        require(
+            versions == plan["versions"] and len(ready) == len(PINS),
+            "DKMS installation incomplete",
+        )
+        self.config()
+        self.config(check=True)
+        require(
+            all((self.root / rel).is_file() for rel in CONFIG),
+            "Missing autoload or blacklist configuration",
+        )
+        for mod in ("xone_dongle", "xpad_noone"):
+            if not self.loaded(mod):
+                self.phase(f"load-{mod}")
+                self.run("modprobe", mod)
+            require(self.loaded(mod), f"{mod} did not load")
+            self.check_loaded(mod)
+        return self.binding()
+
+    def binding(self):
+        devices = self.root / "sys/bus/usb/devices"
+        found = []
+        for path in devices.glob("*/idVendor"):
+            if path.read_text().strip().lower() != "045e":
+                continue
+            dev = path.parent
+            if (dev / "idProduct").read_text().strip().lower() not in FIRMWARE:
+                continue
+            driver = dev / (dev.name + ":1.0") / "driver"
+            found.append(
+                driver.is_symlink()
+                and driver.resolve(strict=True).name == "xone-dongle"
+            )
+        if not found:
+            return "No Xbox adapter detected. Binding and radio unverified."
+        require(
+            all(found),
+            "Drivers installed but adapter binding failed. Inspect diagnostics.",
+        )
+        return "Adapter bound. Check radio and controller input separately."
+
+    def remove(self, plan):
+        self.phase("unload")
+        for mod in MODULES:
+            if self.loaded(mod):
+                self.run("rmmod", mod)
+                require(not self.loaded(mod), f"{mod} still loaded")
+        for name, version in plan["versions"].items():
+            self.phase(f"remove-{name}")
+            require(
+                self.versions(name) == {self.kernel: (version, "installed")},
+                f"{name} registration changed",
+            )
+            self.check_registration(name, version)
+            self.run("dkms", "remove", "-m", name, "-v", version, "-k", self.kernel)
+            require(not self.versions(name), f"{name} registration remains")
+            self.check_modules(name, False)
+        self.phase("remove-configuration")
+        self.config(remove=True)
+        return (
+            "Drivers removed. Firmware, sources and unmanaged configuration retained."
+        )
+
+    def execute(self, remove=False):
+        plan = self.preflight(remove)
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        trusted(self.state, True)
+        require(
+            not self.state.stat().st_mode & 0o077, "Maintenance state must be private"
+        )
+        fd = os.open(self.state, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with tempfile.TemporaryDirectory(dir=self.state) as tmp:
+                work = Path(tmp)
+                if not remove:
+                    self.stage(plan, work)
+                require(
+                    self.preflight(remove) == plan, "System changed during preflight"
+                )
+                writable = (
+                    remove
+                    or len(plan["installed"]) != len(PINS)
+                    or bool(plan["missing_firmware"])
+                    or any(not (self.root / rel).exists() for rel in CONFIG)
+                )
+                self.record = dict(
+                    schema=1,
+                    id=uuid.uuid4().hex,
+                    kernel=self.kernel,
+                    action="uninstall" if remove else "install",
+                    commits={n: p[1] for n, p in PINS.items()},
+                    **plan,
+                )
+                self.phase("prepared")
+                toggle = writable and plan["readonly"] == "enabled"
+                try:
+                    if toggle:
+                        self.phase("disable-protection")
+                        self.run("steamos-readonly", "disable")
+                        require(
+                            self.protection() == "disabled",
+                            "Filesystem is still protected",
+                        )
+                    message = self.remove(plan) if remove else self.install(plan, work)
+                finally:
+                    # A failed disable may already have changed the filesystem.
+                    if toggle:
+                        self.run("steamos-readonly", "enable")
+                    require(
+                        self.protection() == plan["readonly"],
+                        "SteamOS protection restoration failed",
+                    )
+                self.record["result"] = message
+                self.phase("complete")
+                return message
+        finally:
+            os.close(fd)
+
+
+def interrupted(signum, frame):
+    raise InterruptedError("Maintenance interrupted")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("install", "uninstall", "inspect", "verify"))
+    action = parser.parse_args().action
+    require(os.geteuid() == 0, "Driver maintenance requires root")
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root", LC_ALL="C")
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, interrupted)
+    maintenance = Maintenance()
+    if action == "verify":
+        print(maintenance.verify())
+        return
+    if action == "inspect":
+        print(json.dumps(maintenance.inspect(), indent=2, sort_keys=True))
+        return
+    try:
+        print(maintenance.execute(remove=action == "uninstall"))
+    except Exception:
+        if maintenance.record:
+            print(
+                f"Check SteamOS protection and inspect {maintenance.journal} before retrying.",
+                file=sys.stderr,
+            )
+        raise
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(f"Maintenance stopped: {error}", file=sys.stderr)
+        sys.exit(1)

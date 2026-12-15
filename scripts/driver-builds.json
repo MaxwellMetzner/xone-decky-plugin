@@ -1,0 +1,20 @@
+[
+  {
+    "kernel": "7.2.15-valve1-nofrl-1-neptune-72-g904927b2f2ed",
+    "build_id": "45f2f3ddf004d66ae85b1cc4e220e9a06b9468e7",
+    "srcversion": "FF8CFB2C2A73AB8DCEA6E17",
+    "base_commit": "80d3cfa58ecef6324110281f17b01abd40393601",
+    "patch_tips": [],
+    "payload_sha256": "f4fa7a7d55b6db9cff0dc66598700a63e48b9c2475f6cb58bb07b39ad256b183"
+  },
+  {
+    "kernel": "7.2.15-valve1-nofrl-1-neptune-72-g904927b2f2ed",
+    "build_id": "a238ea993e83b761390380d00d81cec3f593e2b9",
+    "srcversion": "FD525919BA10365C63E71C1",
+    "base_commit": "80d3cfa58ecef6324110281f17b01abd40393601",
+    "patch_tips": [
+      "530281fff8687cd42bf3e15ba948e2c81c33e256"
+    ],
+    "payload_sha256": "fd2e8ad08c2544fa489452c8adeac548d1e48e0ae4ee2720057207d29961290f"
+  }
+]

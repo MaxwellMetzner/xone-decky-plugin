@@ -5,7 +5,8 @@ import {
   PanelSectionRow,
   ToggleField,
   staticClasses,
-  Spinner,
+  ConfirmModal,
+  showModal,
   Navigation
 } from '@decky/ui'
 import {
@@ -15,10 +16,15 @@ import {
   definePlugin,
   toaster
 } from '@decky/api'
-import { FaGamepad } from 'react-icons/fa'
+import {
+  FaGamepad, FaBatteryEmpty, FaBatteryQuarter, FaBatteryHalf, FaBatteryThreeQuarters, FaBatteryFull,
+  FaChevronDown, FaChevronUp, FaStethoscope, FaEnvelope, FaTools
+} from 'react-icons/fa'
 import { createNoticeStore, type Notice } from './notices'
 import { createRefreshGuard } from './refresh-guard'
 import { updatePairingRecovery } from './pairing-recovery'
+import { AdapterSummary, Diagnostics, useDiagnostics } from './diagnostics'
+import { compactHealth, currentAdapter, refreshTitle, statusRead, type Adapter } from './health'
 
 const noticeStore = createNoticeStore(() => localStorage)
 
@@ -48,11 +54,9 @@ function Message ({ notice }: { notice: Notice }): React.ReactElement {
   )
 }
 
-function Messages (): React.ReactElement {
-  const notices = useSyncExternalStore(noticeStore.subscribe, noticeStore.getSnapshot)
-  const storageError = useSyncExternalStore(noticeStore.subscribe, noticeStore.getStorageError)
+function Messages ({ notices, storageError }: { notices: Notice[], storageError: string | null }): React.ReactElement {
   return (
-    <PanelSection title='Messages & instructions'>
+    <>
       {storageError !== null && (
         <PanelSectionRow>
           <div role='alert' style={{ padding: '10px', border: '1px solid #e6b450', borderRadius: '6px', marginBottom: '8px' }}>
@@ -66,7 +70,7 @@ function Messages (): React.ReactElement {
           <div role='status' aria-live='polite'><Message notice={notice} /></div>
         </PanelSectionRow>
       ))}
-    </PanelSection>
+    </>
   )
 }
 
@@ -78,6 +82,8 @@ const getInstallStatus = callable<
   xpad_installed: boolean
   fully_installed: boolean
   version: string
+  driver_version: string | null
+  update_channel: string
   error?: string
 }
 >('get_install_status')
@@ -98,6 +104,16 @@ interface Controller {
   firmware: string
 }
 
+function Battery ({ level }: { level: string }): React.ReactElement {
+  const Icon = { critical: FaBatteryEmpty, low: FaBatteryQuarter, normal: FaBatteryHalf, high: FaBatteryThreeQuarters, full: FaBatteryFull }[level.toLowerCase()]
+  return (
+    <span className='xone-battery' style={Icon === FaBatteryQuarter || Icon === FaBatteryEmpty ? { color: '#ffca76' } : undefined}>
+      {Icon != null && <Icon aria-label='Battery' size={18} />}
+      {Icon == null ? 'Battery unknown' : level}
+    </span>
+  )
+}
+
 const getControllers = callable<[], {
   available: boolean
   controllers: Controller[]
@@ -109,13 +125,14 @@ const identifyController = callable<[id: string], {
   error?: string
 }>('identify_controller')
 
+const verifyDrivers = callable<[], { success: boolean, message?: string, error?: string }>('verify_drivers')
+
 const installDrivers = callable<
 [],
 {
   success: boolean
   error?: string
   output?: string
-  reboot_required?: boolean
   message?: string
 }
 >('install_drivers')
@@ -126,6 +143,7 @@ const uninstallDrivers = callable<
   success: boolean
   error?: string
   output?: string
+  message?: string
 }
 >('uninstall_drivers')
 
@@ -147,8 +165,9 @@ const disablePairing = callable<
 }
 >('disable_pairing')
 
-const refreshDongle = callable<[], {
+const refreshDongle = callable<[adapter: Adapter, bindOnly: boolean], {
   success: boolean
+  code?: string
   error?: string
   message?: string
 }>('refresh_dongle')
@@ -178,14 +197,73 @@ const downloadLatestRelease = callable<
 
 const applyUpdate = callable<[], { success: boolean, error?: string }>('apply_update')
 
+interface OperationStatus {
+  active: boolean
+  lifecycle_revision: string | null
+  operation: { id: string, action: string, stage: string, started: string, finished: string | null, duration_ms?: number } | null
+}
+const getOperationStatus = callable<[], OperationStatus>('get_operation_status')
+
+const sections = {
+  Controllers: FaGamepad,
+  Diagnostics: FaStethoscope,
+  Drivers: FaTools,
+  Messages: FaEnvelope
+}
+type Section = keyof typeof sections
+
 function DriverControls (): React.ReactElement {
   const [isInstalled, setIsInstalled] = useState<boolean>(false)
   const [installStatusKnown, setInstallStatusKnown] = useState<boolean>(false)
+  const [backendOperation, setBackendOperation] = useState<OperationStatus | null>(null)
+  const [controlsOffline, setControlsOffline] = useState(false)
+  const [advanced, setAdvanced] = useState(false)
+  const [section, setSection] = useState<Section | null>(null)
+  const [changes, setChanges] = useState(false)
+  const manage = advanced && section === 'Drivers'
+  const diagnostic = advanced && section === 'Diagnostics'
+  const notices = useSyncExternalStore(noticeStore.subscribe, noticeStore.getSnapshot)
+  const storageError = useSyncExternalStore(noticeStore.subscribe, noticeStore.getStorageError)
+  const [driverVersion, setDriverVersion] = useState<string | null>(null)
+  const [channel, setChannel] = useState<string>()
+  const operation = backendOperation?.operation
+  const health = useDiagnostics(`${backendOperation?.lifecycle_revision ?? ''}/${operation?.finished ?? ''}`, diagnostic)
+  const snapshot = health.report.snapshot
+  const latest = useRef(snapshot)
+  latest.current = snapshot
+  const adapter = currentAdapter(snapshot, Date.now())
+  const boundKey = adapter != null && snapshot?.layers.binding.code === 'DRIVER_BOUND'
+    ? `${adapter.port}/${adapter.device}/${adapter.inode}`
+    : null
+  useEffect(() => {
+    let mounted = true
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async (): Promise<void> => {
+      try {
+        const status = await statusRead(getOperationStatus())
+        if (mounted) {
+          setBackendOperation(status)
+          setControlsOffline(false)
+        }
+      } catch {
+        if (mounted) {
+          setBackendOperation(null)
+          setControlsOffline(true)
+        }
+      } finally {
+        if (mounted) timer = setTimeout(() => { void poll() }, 1500)
+      }
+    }
+    void poll()
+    return () => { mounted = false; clearTimeout(timer) }
+  }, [])
+  const [checkingInstall, setCheckingInstall] = useState(true)
   const [installStatusError, setInstallStatusError] = useState<string | null>(null)
   const [updateStatusError, setUpdateStatusError] = useState<string | null>(null)
-  const [version, setVersion] = useState<string>('0.0.0')
-  const [isLoading, setIsLoading] = useState<boolean>(true)
+  const [version, setVersion] = useState<string>()
   const [isInstalling, setIsInstalling] = useState<boolean>(false)
+  const [verifying, setVerifying] = useState(false)
+  const [verification, setVerification] = useState<string | null>(null)
   const [isUninstalling, setIsUninstalling] = useState<boolean>(false)
   const [pairingAvailable, setPairingAvailable] = useState<boolean>(false)
   const [pairingError, setPairingError] = useState<string | null>(null)
@@ -205,6 +283,13 @@ function DriverControls (): React.ReactElement {
     fileExists?: boolean
   }>({ available: false })
   const [isUpdating, setIsUpdating] = useState<boolean>(false)
+  const backendBusy = backendOperation?.active !== false || pairingLoading || identifying !== null || verifying || isInstalling || isUninstalling || isRefreshingAdapter || isUpdating
+  const targetUnavailable = health.busy || adapter == null || snapshot?.layers.binding.code !== 'DRIVER_BOUND'
+  const multiple = snapshot?.layers.usb.code === 'ADAPTER_AMBIGUOUS'
+  const experimentalDriver = version?.endsWith('.xone.1') === true
+  const controllerImpact = controllersAvailable === true && controllersError === null
+    ? `${controllers.length} wireless controller(s) currently detected.`
+    : 'Wireless controller count unavailable.'
   const isPairingActionInProgress = useRef<boolean>(false)
   const adapterRefresh = useRef(createRefreshGuard())
   const pairingRequestVersion = useRef<number>(0)
@@ -214,7 +299,7 @@ function DriverControls (): React.ReactElement {
     const requestVersion = ++pairingRequestVersion.current
     const adapterToken = adapterRefresh.current.token()
     try {
-      const pairingStatus = await getPairingStatus()
+      const pairingStatus = await statusRead(getPairingStatus())
       if (requestVersion !== pairingRequestVersion.current || !adapterRefresh.current.isCurrent(adapterToken) || isPairingActionInProgress.current) return
       setPairingAvailable(pairingStatus.available)
       setIsPairing(pairingStatus.pairing)
@@ -229,26 +314,49 @@ function DriverControls (): React.ReactElement {
     }
   }
 
-  // Check status on mount
+  // Refresh driver metadata after a completed operation, including one started before opening the panel.
+  const driverChange = operation?.action === 'install_drivers' || operation?.action === 'uninstall_drivers' ? operation.finished : null
+  useEffect(() => { setVerification(null); setChanges(false) }, [driverChange, manage])
   useEffect(() => {
+    if (!manage) return
+    let mounted = true
+    setInstallStatusKnown(false)
+    setCheckingInstall(true)
     const checkStatus = async (): Promise<void> => {
       try {
-        const installStatus = await getInstallStatus()
+        const installStatus = await statusRead(getInstallStatus())
+        if (!mounted) return
         setIsInstalled(installStatus.fully_installed)
         setVersion(installStatus.version)
+        setDriverVersion(installStatus.driver_version)
+        setChannel(installStatus.update_channel)
         setInstallStatusKnown(installStatus.error === undefined)
         setInstallStatusError(installStatus.error ?? null)
       } catch (e) {
+        if (!mounted) return
         console.error('Error checking driver status:', e)
         setInstallStatusKnown(false)
         setInstallStatusError(`Driver status unavailable: ${String(e)}`)
+      } finally {
+        if (mounted) setCheckingInstall(false)
       }
-      if (!adapterRefresh.current.isRefreshing() && !isPairingActionInProgress.current) await refreshPairingStatus()
+    }
+    void checkStatus()
+    return () => { mounted = false }
+  }, [manage, driverChange])
+
+  useEffect(() => {
+    if (!manage) return
+    let active = true
+    const checkUpdates = async (): Promise<void> => {
       try {
         // Check for updates
-        const update = await checkForUpdates()
+        const update = await statusRead(checkForUpdates())
+        if (!active) return
         setUpdateStatusError(update.error ?? null)
-        if (update.update_available) {
+        if (!update.update_available) {
+          setUpdateInfo({ available: false })
+        } else {
           setUpdateInfo({
             available: true,
             version: update.latest_version,
@@ -258,14 +366,23 @@ function DriverControls (): React.ReactElement {
           })
         }
       } catch (e) {
+        if (!active) return
         console.error('Error checking update status:', e)
         setUpdateStatusError(`Update status unavailable: ${String(e)}`)
-      } finally {
-        setIsLoading(false)
       }
     }
 
-    void checkStatus()
+    void checkUpdates()
+    return () => { active = false }
+  }, [manage])
+
+  useEffect(() => {
+    setPairingAvailable(false)
+    setIsPairing(false)
+    setPairingError(null)
+    setPairingRecoveryAvailable(false)
+    if (boundKey == null) return
+    void refreshPairingStatus()
 
     // Poll pairing status every second when plugin is open
     let polling = false
@@ -283,17 +400,21 @@ function DriverControls (): React.ReactElement {
       })()
     }, 1000)
 
-    return () => clearInterval(pollInterval)
-  }, [])
+    return () => { pairingRequestVersion.current++; clearInterval(pollInterval) }
+  }, [boundKey])
 
   useEffect(() => {
+    setControllers([])
+    setControllersError(null)
+    setControllersAvailable(null)
+    if (boundKey == null) return
     let active = true
     let timer: ReturnType<typeof setTimeout>
     const refresh = async (): Promise<void> => {
       const adapterToken = adapterRefresh.current.token()
       try {
         if (adapterRefresh.current.isRefreshing()) return
-        const result = await getControllers()
+        const result = await statusRead(getControllers())
         if (!active || !adapterRefresh.current.isCurrent(adapterToken)) return
         if (result.error !== undefined) {
           setControllersError(result.error)
@@ -313,7 +434,7 @@ function DriverControls (): React.ReactElement {
       active = false
       clearTimeout(timer)
     }
-  }, [])
+  }, [boundKey])
 
   const handleIdentify = async (id: string): Promise<void> => {
     setIdentifying(id)
@@ -329,14 +450,26 @@ function DriverControls (): React.ReactElement {
     }
   }
 
+  const handleVerify = async (): Promise<void> => {
+    setVerifying(true)
+    setVerification(null)
+    try {
+      const result = await verifyDrivers()
+      setVerification(result.success ? result.message ?? 'Driver checks passed.' : result.error ?? 'Driver check failed.')
+    } catch {
+      setVerification('Driver check unavailable. Check the plugin connection.')
+    } finally {
+      setVerifying(false)
+    }
+  }
+
   const handleInstall = async (): Promise<void> => {
+    setVerification(null)
     setIsInstalling(true)
     toaster.toast({ title: 'Xone Driver Manager', body: 'Installing drivers...', duration: 5000 })
     try {
       const result = await installDrivers()
-      if (result.reboot_required === true) {
-        notify('Reboot required', `${result.message ?? result.error ?? 'Kernel upgraded!'}\nReboot your Steam Deck, then open Xone Driver Manager and click Install to finish.`, 15000, result.output)
-      } else if (result.success) {
+      if (result.success) {
         notify('Drivers installed', result.message ?? 'Drivers installed!', 5000, result.output)
         setIsInstalled(true)
         setInstallStatusKnown(true)
@@ -353,12 +486,13 @@ function DriverControls (): React.ReactElement {
   }
 
   const handleUninstall = async (): Promise<void> => {
+    setVerification(null)
     setIsUninstalling(true)
     toaster.toast({ title: 'Xone Driver Manager', body: 'Removing drivers...', duration: 3000 })
     try {
       const result = await uninstallDrivers()
       if (result.success) {
-        notify('Drivers removed', 'Drivers removed', 5000, result.output)
+        notify('Drivers removed', result.message ?? 'Drivers removed', 5000, result.output)
         setIsInstalled(false)
         setInstallStatusKnown(true)
         setInstallStatusError(null)
@@ -407,25 +541,25 @@ function DriverControls (): React.ReactElement {
     }
   }
 
-  const handleRefreshAdapter = async (): Promise<void> => {
-    if (isPairingActionInProgress.current || isInstalling || isUninstalling || !adapterRefresh.current.begin()) return
+  const handleRefreshAdapter = async (bindOnly: boolean): Promise<void> => {
+    if (adapter == null || adapter !== currentAdapter(latest.current, Date.now())) {
+      notify('Connection changed', 'Check the adapter again before reconnecting.')
+      return
+    }
+    if (isPairingActionInProgress.current || backendBusy || !adapterRefresh.current.begin()) return
     pairingRequestVersion.current++
     setIsRefreshingAdapter(true)
     try {
-      const result = await refreshDongle()
+      const result = await refreshDongle(adapter, bindOnly)
       setPairingRecoveryAvailable(current => updatePairingRecovery(current, { kind: 'refresh', success: result.success }))
-      if (result.success) {
-        notify('Adapter refreshed', result.message ?? 'Retried the xone driver on the Xbox adapter.')
-      } else {
-        const details = [...new Set([result.error, result.message].filter((text): text is string => text !== undefined && text !== ''))].join('\n')
-        notify('Adapter refresh failed', details !== '' ? details : 'Could not retry the xone driver on the Xbox adapter.')
-      }
+      const details = [...new Set([result.error, result.message].filter((text): text is string => text !== undefined && text !== ''))].join('\n')
+      notify(refreshTitle(result.success, result.code), details !== '' ? details : 'Check adapter health and verify input in Steam.')
     } catch (e) {
       notify('Adapter refresh failed', String(e))
     } finally {
       adapterRefresh.current.end()
       setIsRefreshingAdapter(false)
-      void refreshPairingStatus()
+      if (!bindOnly) void refreshPairingStatus()
     }
   }
 
@@ -464,128 +598,252 @@ function DriverControls (): React.ReactElement {
     }
   }
 
-  if (isLoading) {
+  function confirmAction (label: string, impact: string, run: () => Promise<void>): void {
+    showModal(
+      <ConfirmModal
+        strTitle={label}
+        strDescription={impact}
+        strOKButtonText={label}
+        strCancelButtonText='Cancel'
+        bDestructiveWarning
+        onOK={() => { void run() }}
+      />
+    )
+  }
+
+  const elapsed = operation == null ? 0 : Math.max(0, Math.floor((operation.duration_ms ?? (Date.now() - Date.parse(operation.started))) / 1000))
+  const listReady = boundKey != null && controllersAvailable === true && controllersError == null
+  const showControllers = listReady && controllers.length > 0
+  const canRecover = boundKey != null && pairingRecoveryAvailable && listReady && controllers.length === 0 && !isPairing &&
+    snapshot?.layers.controllers.code === 'NO_CONTROLLER_CONNECTED' && snapshot.layers.input.code === 'NO_GAMEPAD' &&
+    snapshot.layers.firmware.code === 'FIRMWARE_PRESENT'
+  const status = compactHealth(snapshot, health.busy && snapshot == null, Date.now())
+  if (controlsOffline && (status.tone === 'connected' || status.action === 'connect')) {
+    status.tone = 'warning'
+    status.title = 'Controls unavailable'
+    status.hint = 'Reconnecting to Decky…'
+    status.action = undefined
+  } else if (status.tone === 'connected') {
+    if (pairingError != null || controllersError != null || controllersAvailable === false) {
+      status.tone = 'warning'
+      status.title = pairingError != null ? 'Pairing unavailable' : 'Controller status unavailable'
+      status.hint = canRecover ? 'See Diagnostics for driver recovery.' : 'Check the connection again.'
+      status.action = 'check'
+    } else if (listReady && !showControllers) {
+      status.hint = 'No controllers on this adapter'
+    }
+  }
+
+  function menu (name: Section, count?: number): React.ReactElement {
+    const Icon = sections[name]
+    const open = section === name
+    const Arrow = open ? FaChevronUp : FaChevronDown
     return (
-      <PanelSection>
-        <PanelSectionRow>
-          <div style={{ display: 'flex', justifyContent: 'center', padding: '20px' }}>
-            <Spinner />
-          </div>
-        </PanelSectionRow>
-      </PanelSection>
+      <PanelSectionRow>
+        <ButtonItem layout='below' onClick={() => setSection(open ? null : name)}>
+          <span className='xone-menu'>
+            <Icon aria-hidden size={15} />
+            {name}{count != null && ` (${count})`}
+            <Arrow aria-hidden size={11} />
+          </span>
+        </ButtonItem>
+      </PanelSectionRow>
     )
   }
 
   return (
-    <PanelSection>
-      <PanelSectionRow>
-        <div style={{ fontWeight: 'bold', padding: '4px 0' }}>
-          {controllersError !== null
-            ? `Controllers unavailable: ${controllersError}`
-            : controllersAvailable === null
-              ? 'Checking wireless controllers...'
-              : controllersAvailable
-                ? `Wireless controllers: ${controllers.length}`
-                : 'Wireless dongle not detected'}
-        </div>
-      </PanelSectionRow>
-      {controllersError === null && controllersAvailable === true && controllers.length > 0 && (
-        <PanelSectionRow>
-          <div style={{ fontSize: '12px' }}>Controller numbering follows the current list order and may change.</div>
-        </PanelSectionRow>
-      )}
-      {controllersError === null && controllersAvailable === true && controllers.map((controller, index) => (
-        <PanelSectionRow key={controller.id}>
-          <ButtonItem
-            layout='below'
-            label={`Controller ${index + 1}`}
-            description={`Battery: ${controller.battery} | Firmware: ${controller.firmware}`}
-            disabled={identifying !== null}
-            onClick={() => { void handleIdentify(controller.id) }}
-          >
-            {identifying === controller.id ? 'Detecting...' : 'Detect'}
-          </ButtonItem>
-        </PanelSectionRow>
-      ))}
-
-      <PanelSectionRow>
-        <ButtonItem
-          layout='below'
-          label={!installStatusKnown ? 'Driver status unavailable' : isInstalled ? 'Drivers installed' : 'Drivers not installed'}
-          description={installStatusError ?? undefined}
-          onClick={() => { void handleInstall() }}
-          disabled={isInstalling || isUninstalling || isRefreshingAdapter}
-        >
-          {isInstalling ? 'Installing...' : !installStatusKnown ? 'Install / Reinstall' : isInstalled ? 'Reinstall' : 'Install'}
-        </ButtonItem>
-      </PanelSectionRow>
-
-      {installStatusKnown && isInstalled && (
-        <PanelSectionRow>
-          <ButtonItem layout='below' label='Remove drivers' onClick={() => { void handleUninstall() }} disabled={isInstalling || isUninstalling || isRefreshingAdapter}>
-            {isUninstalling ? 'Uninstalling...' : 'Uninstall'}
-          </ButtonItem>
-        </PanelSectionRow>
-      )}
-
-      {/* Pairing Toggle */}
-      <PanelSectionRow>
-        <ToggleField
-          label='Dongle Pairing Mode'
-          description={pairingError ?? (!pairingAvailable ? 'Dongle not detected' : isPairing ? 'Press pairing button on controller' : 'Enable to pair')}
-          checked={isPairing}
-          disabled={pairingLoading || isRefreshingAdapter || !pairingAvailable}
-          onChange={(checked) => { void handlePairingToggle(checked) }}
-        />
-      </PanelSectionRow>
-      {(!pairingAvailable || pairingRecoveryAvailable) && (
-        <PanelSectionRow>
-          <ButtonItem
-            layout='below'
-            label='Refresh adapter'
-            description='Retries the Xbox adapter driver and may disconnect Xbox controllers. If Linux cannot identify the adapter, unplug and reconnect the adapter itself. Other USB devices are not reset.'
-            disabled={isRefreshingAdapter || pairingLoading || isInstalling || isUninstalling}
-            onClick={() => { void handleRefreshAdapter() }}
-          >
-            {isRefreshingAdapter ? 'Refreshing...' : 'Refresh adapter'}
-          </ButtonItem>
-        </PanelSectionRow>
-      )}
-
-      {/* Update Banner */}
-      {updateStatusError !== null && (
-        <PanelSectionRow>
-          <div role='status'>{updateStatusError}</div>
-        </PanelSectionRow>
-      )}
-      {updateInfo.available && (
-        <PanelSectionRow>
-          <div style={{
-            padding: '12px',
-            backgroundColor: 'rgba(92, 163, 43, 0.15)',
-            border: '1px solid #5ba32b',
-            width: '100%',
-            borderRadius: '8px',
-            marginTop: '8px'
-          }}
-          >
-            <div style={{ fontWeight: 'bold', color: '#5ba32b', marginBottom: '8px' }}>
-              Update Available (v{updateInfo.version ?? ''})
-            </div>
-            <ButtonItem layout='below' onClick={() => { void handleUpdate() }} disabled={isUpdating}>
-              {isUpdating ? 'Updating...' : 'Download & Install Update'}
+    <>
+      <PanelSection title='Xbox Wireless'>
+        <AdapterSummary {...status} />
+        {operation != null && backendOperation?.active === true && (
+          <PanelSectionRow>
+            <div className='xone-sub' role='status'>{operation.action.replace(/_/g, ' ')} · {operation.stage.replace(/_/g, ' ')} · {elapsed}s</div>
+          </PanelSectionRow>
+        )}
+        {status.action === 'check' && (
+          <PanelSectionRow>
+            <ButtonItem layout='below' disabled={health.busy} onClick={() => { void health.capture() }}>
+              {health.busy ? 'Checking…' : 'Check again'}
             </ButtonItem>
-          </div>
+          </PanelSectionRow>
+        )}
+        {status.action === 'drivers' && !manage && (
+          <PanelSectionRow>
+            <ButtonItem layout='below' onClick={() => { setAdvanced(true); setSection('Drivers') }}>Review drivers</ButtonItem>
+          </PanelSectionRow>
+        )}
+        {status.action === 'connect' && adapter != null && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout='below' disabled={backendBusy || health.busy}
+              onClick={() => confirmAction('Reconnect driver', `Connect xone to the Xbox adapter at USB ${adapter.port}, device ${adapter.device}? This may open pairing. If it fails, reconnect only the Xbox adapter.`, async () => await handleRefreshAdapter(true))}
+            >
+              {isRefreshingAdapter ? 'Connecting…' : 'Reconnect driver'}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {listReady && controllers.map((controller, index) => (
+          <PanelSectionRow key={controller.id}>
+            <div className='xone-controller'>
+              <FaGamepad size={19} aria-hidden />
+              <span>Controller {index + 1}</span>
+              <Battery level={controller.battery} />
+            </div>
+          </PanelSectionRow>
+        ))}
+        {boundKey != null && pairingAvailable && (status.tone === 'connected' || isPairing) && (
+          <PanelSectionRow>
+            <ToggleField
+              label='Pairing mode'
+              description={isPairing ? 'Hold the pairing button on your controller.' : undefined}
+              checked={isPairing}
+              disabled={backendBusy || targetUnavailable}
+              onChange={(checked) => { void handlePairingToggle(checked) }}
+            />
+          </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <ToggleField
+            label='Advanced'
+            checked={advanced}
+            onChange={checked => { setAdvanced(checked); setSection(null) }}
+          />
         </PanelSectionRow>
-      )}
+        {storageError != null && <PanelSectionRow><div role='alert' className='xone-sub'>Messages may not be saved.</div></PanelSectionRow>}
+        {advanced && (
+          <>
+            {showControllers && menu('Controllers')}
+            {showControllers && section === 'Controllers' && controllers.map((controller, index) => (
+              <PanelSectionRow key={controller.id}>
+                <ButtonItem
+                  layout='below'
+                  description={`Firmware ${controller.firmware} · Short rumble`}
+                  disabled={backendBusy || targetUnavailable}
+                  onClick={() => { void handleIdentify(controller.id) }}
+                >
+                  {identifying === controller.id ? 'Identifying…' : `Identify controller ${index + 1}`}
+                </ButtonItem>
+              </PanelSectionRow>
+            ))}
+            {menu('Diagnostics')}
+            {diagnostic && (
+              <>
+                {operation?.finished != null && <PanelSectionRow><div className='xone-sub'>Last action · {operation.action.replace(/_/g, ' ')} · {operation.stage.replace(/_/g, ' ')} · {elapsed}s</div></PanelSectionRow>}
+                {controllersError != null && <PanelSectionRow>{controllersError}</PanelSectionRow>}
+                {pairingError != null && <PanelSectionRow>{pairingError}</PanelSectionRow>}
+                {canRecover && adapter != null && (
+                  <PanelSectionRow>
+                    <ButtonItem
+                      layout='below'
+                      disabled={backendBusy || health.busy}
+                      onClick={() => confirmAction('Refresh adapter', `Disconnect and reconnect xone on USB ${adapter.port}, device ${adapter.device}. This can interrupt wireless input. ${controllerImpact}`, async () => await handleRefreshAdapter(false))}
+                    >
+                      {isRefreshingAdapter ? 'Refreshing…' : 'Refresh adapter'}
+                    </ButtonItem>
+                  </PanelSectionRow>
+                )}
+                <Diagnostics {...health} />
+              </>
+            )}
+            {menu('Drivers')}
+            {manage && (
+              <>
+                <PanelSectionRow>
+                  <ButtonItem
+                    layout='below'
+                    label={checkingInstall ? 'Checking drivers…' : !installStatusKnown ? 'Driver status unavailable' : isInstalled ? 'Drivers installed' : 'Drivers not installed'}
+                    description={installStatusError ?? 'Read-only check of driver files and firmware.'}
+                    disabled={checkingInstall || backendBusy || health.busy}
+                    onClick={() => { void handleVerify() }}
+                  >
+                    {verifying ? 'Verifying…' : 'Verify drivers'}
+                  </ButtonItem>
+                </PanelSectionRow>
+                {verification != null && (
+                  <PanelSectionRow><div role='status' className='xone-message'>{verification}</div></PanelSectionRow>
+                )}
+                <PanelSectionRow>
+                  <ButtonItem layout='below' onClick={() => setChanges(!changes)}>
+                    {changes ? 'Hide driver options' : 'Driver options'}
+                  </ButtonItem>
+                </PanelSectionRow>
+                {changes && (
+                  <>
+                    <PanelSectionRow>
+                      <div className='xone-sub'>
+                        {experimentalDriver && <div>Experimental xone installer</div>}
+                        Plugin · {version ?? 'Unknown'} {snapshot?.plugin_commit?.slice(0, 7)}<br />
+                        xone · {driverVersion ?? 'Version unavailable'}<br />
+                        Kernel · {snapshot?.kernel ?? 'Unknown'}<br />
+                        Updates · {channel === 'development' ? 'Off (development)' : channel ?? 'Unknown'}
+                      </div>
+                    </PanelSectionRow>
+                    <PanelSectionRow>
+                      <ButtonItem
+                        layout='below'
+                        onClick={() => confirmAction(
+                          isInstalled ? 'Repair drivers' : 'Install drivers',
+                          `${experimentalDriver ? 'Experimental xone fork. Live installation and rollback are unverified. ' : ''}This may temporarily disable filesystem protection, install pinned drivers and Microsoft firmware, and blacklist xpad and mt76x2u. Legacy controllers and USB Wi-Fi may stop working. Active conflicting drivers block installation. ${controllerImpact}`,
+                          handleInstall
+                        )}
+                        disabled={!installStatusKnown || checkingInstall || backendBusy || multiple || health.busy}
+                      >
+                        {isInstalling ? 'Installing…' : isInstalled ? 'Repair drivers' : 'Install drivers'}
+                      </ButtonItem>
+                    </PanelSectionRow>
+                    {installStatusKnown && isInstalled && (
+                      <PanelSectionRow>
+                        <ButtonItem
+                          layout='below'
+                          onClick={() => confirmAction(
+                            'Uninstall drivers',
+                            `Unload and remove xone and xpad-noone for this kernel. This temporarily allows system writes and disconnects affected controllers. Firmware, sources and existing settings including unmanaged blacklists stay in place. ${controllerImpact}`,
+                            handleUninstall
+                          )}
+                          disabled={checkingInstall || backendBusy || multiple || health.busy}
+                        >
+                          {isUninstalling ? 'Uninstalling…' : 'Uninstall drivers'}
+                        </ButtonItem>
+                      </PanelSectionRow>
+                    )}
+                  </>
+                )}
 
-      {/* Version footer */}
-      <PanelSectionRow>
-        <div style={{ textAlign: 'center', fontSize: '10px', color: '#888', padding: '10px 0', opacity: 0.6 }}>
-          v{version}
-        </div>
-      </PanelSectionRow>
-    </PanelSection>
+                {/* Update Banner */}
+                {updateStatusError !== null && (
+                  <PanelSectionRow>
+                    <div role='status'>{updateStatusError}</div>
+                  </PanelSectionRow>
+                )}
+                {updateInfo.available && (
+                  <PanelSectionRow>
+                    <div style={{
+                      padding: '12px',
+                      backgroundColor: 'rgba(92, 163, 43, 0.15)',
+                      border: '1px solid #5ba32b',
+                      width: '100%',
+                      borderRadius: '8px',
+                      marginTop: '8px'
+                    }}
+                    >
+                      <div style={{ fontWeight: 'bold', color: '#5ba32b', marginBottom: '8px' }}>
+                        Update Available (v{updateInfo.version ?? ''})
+                      </div>
+                      <ButtonItem layout='below' onClick={() => { confirmAction('Update plugin', 'This replaces Xone Driver Manager and reloads the panel.', handleUpdate) }} disabled={backendBusy || multiple}>
+                        {isUpdating ? 'Updating...' : 'Download & Install Update'}
+                      </ButtonItem>
+                    </div>
+                  </PanelSectionRow>
+                )}
+
+              </>
+            )}
+            {(notices.length > 0 || storageError != null) && menu('Messages', notices.length)}
+            {section === 'Messages' && <Messages notices={notices} storageError={storageError} />}
+          </>
+        )}
+      </PanelSection>
+    </>
   )
 }
 
@@ -601,12 +859,35 @@ function Content (): React.ReactElement {
             overflow-wrap: anywhere;
             white-space: normal;
           }
-          .xone-panel {
-            width: 100%;
+          .xone-panel { width: 100%; }
+          .xone-panel .xone-status, .xone-panel .xone-controller, .xone-panel .xone-battery, .xone-panel .xone-menu {
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            line-height: 1.35;
           }
+          .xone-panel .xone-status {
+            padding: 9px 11px;
+            width: 100%;
+            font-size: 15px;
+            background: rgba(145,183,214,.1);
+            border-radius: 6px;
+            margin: 4px 0;
+          }
+          .xone-panel .xone-menu { width: 100%; text-align: left; }
+          .xone-panel .xone-menu svg:last-child { margin-left: auto; opacity: .75; }
+          .xone-panel .xone-status > svg, .xone-panel .xone-controller > svg { flex: none; color: #a6cee9; }
+          .xone-panel .xone-status[data-tone=connected] { background: rgba(83,198,150,.11); }
+          .xone-panel .xone-status[data-tone=warning] { background: rgba(238,173,71,.12); }
+          .xone-panel .xone-status[data-tone=connected] > svg { color: #80daa4; }
+          .xone-panel .xone-status[data-tone=warning] > svg { color: #ffca76; }
+          .xone-panel .xone-sub, .xone-panel .xone-message { font-size: 13px; color: #d2dfec; margin-top: 3px; }
+          .xone-panel .xone-controller { padding: 8px 2px; font-size: 15px; }
+          .xone-panel .xone-battery { margin-left: auto; gap: 5px; color: #d2dfec; font-size: 13px; }
+          .xone-panel .xone-message { padding: 6px 0; }
+
         `}
       </style>
-      <Messages />
       <DriverControls />
     </div>
   )
@@ -615,12 +896,12 @@ function Content (): React.ReactElement {
 export default definePlugin(() => {
   const kernelUpdateListener = addEventListener<[string, string]>(
     'kernel_update_detected',
-    () => notify('Drivers need reinstalling', 'Drivers need reinstalling after an OS update. Click Install in Xone Driver Manager to reinstall them.', 10000)
+    () => notify('Drivers need reinstalling', 'Open Advanced → Drivers to review the SteamOS update.', 10000)
   )
 
   return {
     name: 'Xone Driver Manager',
-    titleView: <div className={staticClasses.Title}>Xone Driver Manager</div>,
+    titleView: <div className={staticClasses.Title}>Xone</div>,
     content: <Content />,
     icon: <FaGamepad />,
     onDismount () {

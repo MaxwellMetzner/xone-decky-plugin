@@ -1,5 +1,19 @@
 # Changelog
 
+### 0.4.0-rc.2
+
+- Distinguish controllers on this adapter from controllers using other connections.
+- Build separate upstream and experimental installers. Verify the installed xone version and block automatic switches between driver families.
+- Include the experimental driver source, build manifest and checksums alongside the two plugin ZIPs. Updates are manual.
+
+### 0.4.0-rc.1
+
+- Show adapter status, numbered controllers and battery levels in a compact view. Open one Advanced section at a time.
+- Surface connection issues and offer a read-only status check. Only offer driver attachment for a recognized, detached adapter.
+- Add diagnostic history, report export and read-only driver verification. Keep driver changes behind confirmation.
+- Withdraw USB reset after a shared dock disconnect. A failed wake can still require physically reconnecting the Xbox adapter.
+- Keep in-panel upstream updates disabled. The package contains no experimental kernel modules. Driver repair and removal still need hardware validation.
+
 ### 0.3.3
 
  - Fix headers being installed for the wrong kernel package on SteamOS preview/beta builds (e.g. `-drm-exec`), causing an unbreakable DKMS "kernel headers mismatch" reboot loop ([xone-steam-deck-installer#1](https://github.com/SavageCore/xone-steam-deck-installer/issues/1)). Kernel package is now derived from the actual running kernel via `pkgbase` instead of guessing the latest installed `linux-neptune-N`

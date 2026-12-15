@@ -1,0 +1,11 @@
+{
+  "7.2.15-valve1-nofrl-1-neptune-72-g904927b2f2ed": {
+    "image_sha256": "f31173a698d8460d4696a013b0b8ff14542b2469021edc541e669e669113d7a1",
+    "build_id": "03284bf0c87b1e49de2a37f66641effa3d86fe0e",
+    "certificate_sha256": "7fd4a712277a7441e11a20749702f2757c3094ac0f320b9201f7a24876b11b3e",
+    "modules": {
+      "rfkill": "ace9c4776193e5e658e845293fb1db1881069974aeeeac3931831f122c7c0eea",
+      "cfg80211": "965bb06fc30f1a44b97e957cb483752106f80a10515b85cc58b858d84137ae21"
+    }
+  }
+}

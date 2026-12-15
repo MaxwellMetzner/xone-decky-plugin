@@ -10,31 +10,52 @@ import ctypes
 import struct
 import errno
 import re
+import functools
+import runpy
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
 import decky
 
+_diagnostic_script = Path(__file__).resolve().parent / "scripts/xone_diagnostics.py"
+if not _diagnostic_script.is_file():
+    _diagnostic_script = (
+        Path(__file__).resolve().parent / "defaults/scripts/xone_diagnostics.py"
+    )
+diagnostics = SimpleNamespace(**runpy.run_path(str(_diagnostic_script)))
+runtime = SimpleNamespace(
+    **runpy.run_path(str(_diagnostic_script.with_name("xone_runtime.py")))
+)
+
 # Constants
-XONE_LOCAL_REPO = "/home/deck/repos/xone"
-XPAD_NOONE_LOCAL_REPO = "/home/deck/repos/xpad-noone"
-XONE_REMOTE_REPO = "https://github.com/dlundqvist/xone"
-XPAD_NOONE_REMOTE_REPO = "https://github.com/forkymcforkface/xpad-noone"
-XPAD_NOONE_VERSION = "1.0"
 DONGLE_PAIRING_GLOB = "/sys/bus/usb/drivers/xone-dongle/*/pairing"
 USB_DEVICE_GLOB = "/sys/bus/usb/devices/*/idVendor"
-XONE_DONGLE_PRODUCTS = {"02e6", "02fe", "02f9", "091e"}
+XONE_DONGLE_PRODUCTS = diagnostics.PRODUCTS
 XONE_DRIVER_BIND = "/sys/bus/usb/drivers/xone-dongle/bind"
 XONE_DRIVER_UNBIND = "/sys/bus/usb/drivers/xone-dongle/unbind"
+# A failed firmware load on the Deck surfaced 5.137 seconds after binding.
+LEGACY_SETTLE_SECONDS = 7
+REFRESH_TIMEOUT_SECONDS = 35
 
-REQUIRED_PACKAGES = [
-    "curl",
-    "wget",
-    "git",
-    "gcc",
-    "cabextract",
-    "dkms",
-    "libisl",
-    "libmpc",
-    "plymouth",
-]
+MAINTENANCE_ENV = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "LC_ALL": "C",
+    "HOME": "/root",
+}
+
+
+def packaged_metadata() -> dict:
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "package.json")) as file:
+            metadata = json.load(file)
+            return metadata if isinstance(metadata, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def development_updates_disabled() -> bool:
+    return packaged_metadata().get("xoneUpdateChannel") != "upstream"
 
 
 class FFEnvelope(ctypes.Structure):
@@ -117,6 +138,17 @@ def _wireless_gamepads() -> tuple:
     return bool(pairing_paths), clients
 
 
+def _wireless_clients_idle(status: str) -> bool:
+    # xone publishes a slot before association increments the active count.
+    lines = status.splitlines()
+    if not lines or lines[0] != "Active clients: 0":
+        return False
+    if len(lines) == 1:
+        return True
+    # With a slot table, require all 16 entries, in order, with no markers.
+    return lines[1:] == [f"[{i:02}]\t[{i+8:02}]" for i in range(8)]
+
+
 def _dongle_usb_devices() -> list:
     devices = []
     for vendor_path in glob.glob(USB_DEVICE_GLOB):
@@ -145,6 +177,37 @@ def _usb_device_identity(device: str) -> tuple:
     if not bus.isdigit() or not number.isdigit():
         raise ValueError("Invalid USB device identity")
     return info.st_dev, info.st_ino, bus, number
+
+
+def _pairing_blocker(interface: str) -> str | None:
+    init = diagnostics.initialization(Path(interface))
+    if init is not None and init["code"] != "INIT_READY":
+        return init["evidence"]
+    return None
+
+
+def _pairing_target():
+    paths = glob.glob(DONGLE_PAIRING_GLOB)
+    if not paths:
+        raise ValueError(_dongle_unavailable_message())
+    devices = _dongle_usb_devices()
+    if len(paths) != 1 or len(devices) != 1:
+        raise ValueError("Pairing requires exactly one identified wireless adapter.")
+    interface = os.path.realpath(os.path.dirname(paths[0]))
+    device = os.path.realpath(devices[0])
+    if (
+        os.path.dirname(interface) != device
+        or not re.fullmatch(
+            re.escape(os.path.basename(device)) + r":\d+\.\d+",
+            os.path.basename(interface),
+        )
+        or os.path.realpath(os.path.join(interface, "driver"))
+        != os.path.realpath(os.path.dirname(XONE_DRIVER_BIND))
+    ):
+        raise ValueError("Pairing interface identity or driver changed.")
+    if blocker := _pairing_blocker(interface):
+        raise ValueError(blocker)
+    return os.path.join(interface, "pairing"), _usb_device_identity(device)
 
 
 def _dongle_unavailable_message() -> str:
@@ -188,20 +251,238 @@ def get_clean_env():
     return env
 
 
+def observed_operation(method):
+    @functools.wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        if getattr(self, "_closing", False):
+            return {
+                "success": False,
+                "code": "PLUGIN_UNLOADING",
+                "error": "Plugin is unloading.",
+            }
+        task = getattr(self, "_mutation", None)
+        if task is not None and not task.done():
+            return {
+                "success": False,
+                "code": "OPERATION_BUSY",
+                "error": "A device operation is already in progress.",
+                "operation_id": self._operation["id"],
+            }
+        lock = None
+        if getattr(self, "_state_dir", None) is not None:
+            try:
+                lock = runtime.mutation_lock(self._state_dir)
+            except OSError as e:
+                return {
+                    "success": False,
+                    "code": (
+                        "OPERATION_BUSY"
+                        if isinstance(e, BlockingIOError)
+                        else "OPERATION_LOCK_FAILED"
+                    ),
+                    "error": "Another device operation is active or its lock is unavailable.",
+                    "errno": e.errno,
+                }
+        state = dict(
+            id=uuid.uuid4().hex,
+            action=method.__name__,
+            stage="preflight",
+            started=diagnostics.timestamp(),
+            finished=None,
+        )
+        self._operation = state
+        self._mutation_fd = lock
+        self._mutation = asyncio.create_task(
+            self._execute_operation(method, args, kwargs, state)
+        )
+        return await asyncio.shield(self._mutation)
+
+    return wrapped
+
+
 class Plugin:
     """Xone Driver Manager Decky Plugin"""
 
     async def _main(self):
         """Called when the plugin loads"""
         self.loop = asyncio.get_event_loop()
-        decky.logger.info("Xone Driver Manager loaded")
+        commit = packaged_metadata().get("xoneBuildCommit", "")
+        suffix = (
+            f" ({commit})"
+            if isinstance(commit, str) and re.fullmatch(r"[a-f0-9]{40}", commit)
+            else ""
+        )
+        decky.logger.info(f"Xone Driver Manager loaded{suffix}")
+        self._diagnostic_recorder = diagnostics.Recorder()
+        self._state_dir = self._diagnostic_recorder.directory
+        self._closing = False
+        self._diagnostic_lock = asyncio.Lock()
+        self._diagnostic_wakeup = asyncio.Event()
+        self._lifecycle_hints = set()
+        self._sleep_offset = runtime.sleep_offset()
+        try:
+            self._uevents = runtime.watch_uevents(
+                self.loop, XONE_DONGLE_PRODUCTS, self._on_device_event
+            )
+        except (OSError, AttributeError, NotImplementedError):
+            self._uevents = None
+        self._diagnostic_fault = None
+        self._last_diagnostic_fault = None
+        self._diagnostic_task = asyncio.create_task(self._observe_changes())
 
         # Check for SteamOS updates on startup
         await self._check_kernel_mismatch()
 
     async def _unload(self):
         """Called when the plugin unloads"""
+        self._closing = True
+        sock = getattr(self, "_uevents", None)
+        if sock is not None:
+            self.loop.remove_reader(sock.fileno())
+            sock.close()
+            self._uevents = None
+        mutation = getattr(self, "_mutation", None)
+        if mutation is not None and not mutation.done():
+            await asyncio.shield(mutation)
+        task = getattr(self, "_diagnostic_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await self._observe("plugin", "unload")
         decky.logger.info("Xone Driver Manager unloaded")
+
+    async def _observe_changes(self):
+        await self._observe("plugin", "load")
+        while True:
+            try:
+                await asyncio.wait_for(self._diagnostic_wakeup.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                pass
+            if self._lifecycle_hints:
+                await asyncio.sleep(2)
+            self._diagnostic_wakeup.clear()
+            hints = sorted(self._lifecycle_hints)
+            self._lifecycle_hints.clear()
+            offset = runtime.sleep_offset()
+            if offset - self._sleep_offset > 1:
+                hints.append("resume_observed")
+                self._invalidate_recovery()
+            self._sleep_offset = offset
+            fault, self._diagnostic_fault = self._diagnostic_fault, None
+            if fault:
+                await self._observe("pairing_status", "error", outcome=fault)
+            if hints:
+                await self._observe("lifecycle", "reconcile", outcome={"events": hints})
+                self._lifecycle_revision = uuid.uuid4().hex
+            elif not fault:
+                await self._observe("observe", "sample")
+
+    def _on_device_event(self, event):
+        self._lifecycle_hints.add(event)
+        self._diagnostic_wakeup.set()
+
+    def _invalidate_recovery(self):
+        self._recovery_interface = None
+        self._recovery_identity = None
+        self._recovery_error = None
+        self._last_diagnostic_fault = None
+
+    async def _observe(self, action, stage, operation=None, outcome=None):
+        try:
+            return await asyncio.wait_for(
+                self._capture_diagnostics(action, stage, operation, outcome), timeout=12
+            )
+        except asyncio.TimeoutError:
+            return {"error": "Diagnostic request timed out"}
+
+    async def _capture_diagnostics(self, action, stage, operation, outcome):
+        async with self._diagnostic_lock:
+            started = time.monotonic()
+            try:
+                rc, raw = await asyncio.to_thread(
+                    diagnostics.command,
+                    [
+                        "/usr/bin/python3",
+                        "-I",
+                        "-B",
+                        str(_diagnostic_script),
+                        "--plugin-dir",
+                        str(Path(__file__).resolve().parent),
+                    ],
+                    9,
+                    32768,
+                )
+                if rc:
+                    raise ValueError(f"collector exited {rc}")
+                snapshot = json.loads(raw)["snapshot"]
+            except (OSError, ValueError, KeyError) as e:
+                decky.logger.warning(
+                    f"Diagnostic collection unavailable ({type(e).__name__})"
+                )
+                snapshot = diagnostics.failed_snapshot(
+                    packaged_metadata().get("xoneBuildCommit"),
+                    round((time.monotonic() - started) * 1000),
+                    getattr(e, "errno", None),
+                )
+            report = {"snapshot": snapshot, "schema_version": 1}
+            snapshot["operation"] = await self.get_operation_status()
+            try:
+                await asyncio.to_thread(
+                    self._diagnostic_recorder.append,
+                    snapshot,
+                    action,
+                    stage,
+                    operation,
+                    outcome,
+                )
+            except (OSError, ValueError) as e:
+                report["history_error"] = (
+                    f"Diagnostic history unavailable ({type(e).__name__})"
+                )
+            return report
+
+    async def get_health_snapshot(self) -> dict:
+        return await self._observe("observe", "sample")
+
+    async def export_diagnostics(self, format: str = "json") -> dict:
+        if format not in ("json", "text"):
+            return {"error": "Choose json or text"}
+        report = await self.get_health_snapshot()
+        if "snapshot" not in report:
+            return report
+        try:
+            async with self._diagnostic_lock:
+                report["history"] = await asyncio.to_thread(
+                    diagnostics.history, self._diagnostic_recorder.directory
+                )
+        except OSError as e:
+            report["history_error"] = f"History read failed (errno {e.errno})"
+        if format == "json":
+            return {
+                "format": format,
+                "content": json.dumps(report, separators=(",", ":")),
+            }
+        return {
+            "format": format,
+            "snapshot": report["snapshot"],
+            "history_error": report.get("history_error"),
+            "recent_events": [
+                {
+                    "timestamp": event["snapshot"]["timestamp"],
+                    "action": event["action"],
+                    "stage": event["stage"],
+                    "status": (event.get("outcome") or {}).get("status"),
+                    "events": (event.get("outcome") or {}).get("events", []),
+                    "usb": event["snapshot"]["layers"]["usb"]["code"],
+                    "controllers": event["snapshot"]["layers"]["controllers"]["code"],
+                }
+                for event in reversed(report.get("history", [])[-6:])
+            ],
+            "content": diagnostics.text_report(report),
+        }
 
     async def _uninstall(self):
         """Called when plugin is uninstalled"""
@@ -231,23 +512,20 @@ class Plugin:
 
         xone_installed = False
         xpad_installed = False
+        driver_version = None
         error = None
         try:
             env = get_clean_env()
 
-            current_kernel = subprocess.run(
-                ["uname", "-r"], capture_output=True, text=True, env=env, check=True
-            ).stdout.strip()
-            xone_result = subprocess.run(
+            current_kernel = os.uname().release
+            xone_result = await runtime.run(
                 ["dkms", "status", "-m", "xone", "-k", current_kernel],
-                capture_output=True,
-                text=True,
+                timeout=5,
                 env=env,
             )
-            xpad_result = subprocess.run(
+            xpad_result = await runtime.run(
                 ["dkms", "status", "-m", "xpad-noone", "-k", current_kernel],
-                capture_output=True,
-                text=True,
+                timeout=5,
                 env=env,
             )
 
@@ -263,17 +541,29 @@ class Plugin:
                 f"dkms status xpad-noone: stdout='{xpad_result.stdout.strip()}' stderr='{xpad_result.stderr.strip()}' rc={xpad_result.returncode}"
             )
 
-            # Check for "installed" in the output (more reliable than just checking if non-empty)
-            xone_installed = "installed" in xone_result.stdout.lower()
-            xpad_installed = "installed" in xpad_result.stdout.lower()
+            def installed_version(name, output):
+                if not output.strip():
+                    return None
+                match = re.fullmatch(
+                    rf"{re.escape(name)}/([^,\s]+), {re.escape(current_kernel)}, x86_64: installed",
+                    output.strip(),
+                )
+                if not match:
+                    raise ValueError(
+                        f"Unexpected DKMS status for {name}. Inspect before maintenance."
+                    )
+                return match[1]
+
+            driver_version = installed_version("xone", xone_result.stdout)
+            xone_installed = driver_version is not None
+            xpad_installed = (
+                installed_version("xpad-noone", xpad_result.stdout) is not None
+            )
 
             decky.logger.info(
                 f"Install status: xone={xone_installed}, xpad={xpad_installed}"
             )
         except Exception as e:
-            # dkms missing (e.g. SteamOS update wiped the rootfs) means the
-            # drivers aren't installed - that's a legitimate, expected state,
-            # not a reason to fall back to a fake version.
             decky.logger.error(f"Error checking dkms status: {e}")
             error = str(e)
 
@@ -282,6 +572,10 @@ class Plugin:
             "xpad_installed": xpad_installed,
             "fully_installed": xone_installed and xpad_installed,
             "version": version,
+            "driver_version": driver_version,
+            "update_channel": (
+                "development" if development_updates_disabled() else "upstream"
+            ),
         }
         if error:
             result["error"] = error
@@ -352,6 +646,8 @@ class Plugin:
 
     async def check_for_updates(self) -> dict:
         """Check for updates on GitHub"""
+        if development_updates_disabled():
+            return {"update_available": False}
         try:
             # Read current version
             status = await self.get_install_status()
@@ -360,10 +656,9 @@ class Plugin:
             # Fetch latest release from GitHub
             # Use curl to avoid SSL issues and handle environment cleaning
             url = "https://api.github.com/repos/SavageCore/xone-decky-plugin/releases/latest"
-            result = subprocess.run(
+            result = await runtime.run(
                 ["curl", "-s", "-H", "Accept: application/vnd.github.v3+json", url],
-                capture_output=True,
-                text=True,
+                timeout=10,
                 env=get_clean_env(),
             )
 
@@ -396,7 +691,9 @@ class Plugin:
                 downloads_dir = "/home/deck/Downloads"
                 local_path = os.path.join(downloads_dir, filename)
                 if os.path.exists(local_path):
-                    file_exists = self._verify_checksum(latest_version_str, local_path)
+                    file_exists = await asyncio.to_thread(
+                        self._verify_checksum, latest_version_str, local_path
+                    )
 
             return {
                 "update_available": update_available,
@@ -412,8 +709,11 @@ class Plugin:
             decky.logger.error(f"Error checking for updates: {e}")
             return {"update_available": False, "error": str(e)}
 
+    @observed_operation
     async def download_latest_release(self, url: str) -> dict:
         """Download the latest release zip to Downloads folder"""
+        if development_updates_disabled():
+            return {"success": False, "error": "Updates disabled for this build"}
         try:
             if not url:
                 return {"success": False, "error": "No download URL provided"}
@@ -421,6 +721,10 @@ class Plugin:
             # Get latest version for checksumming
             update_status = await self.check_for_updates()
             latest_tag = update_status.get("latest_tag")
+            if url != update_status.get("download_url") or not url.startswith(
+                "https://github.com/SavageCore/xone-decky-plugin/releases/download/"
+            ):
+                return {"success": False, "error": "Unrecognized release asset"}
 
             downloads_dir = "/home/deck/Downloads"
             os.makedirs(downloads_dir, exist_ok=True)
@@ -431,10 +735,22 @@ class Plugin:
             decky.logger.info(f"Downloading update from {url} to {dest_path}")
 
             # Use curl for download
-            result = subprocess.run(
-                ["curl", "-L", "-o", dest_path, url],
-                capture_output=True,
-                text=True,
+            result = await runtime.run(
+                [
+                    "curl",
+                    "--fail",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-filesize",
+                    "33554432",
+                    "-L",
+                    "-o",
+                    dest_path,
+                    url,
+                ],
+                timeout=60,
                 env=get_clean_env(),
             )
 
@@ -443,7 +759,7 @@ class Plugin:
 
             # Calculate and save hash
             if latest_tag:
-                file_hash = self._calculate_hash(dest_path)
+                file_hash = await asyncio.to_thread(self._calculate_hash, dest_path)
                 self._save_checksum(latest_tag, file_hash)
 
             return {"success": True, "path": dest_path}
@@ -451,8 +767,11 @@ class Plugin:
             decky.logger.error(f"Error downloading update: {e}")
             return {"success": False, "error": str(e)}
 
+    @observed_operation
     async def apply_update(self) -> dict:
         """Replace current plugin files with the downloaded update"""
+        if development_updates_disabled():
+            return {"success": False, "error": "Updates disabled for this build"}
         try:
             # 1. Verify file
             update_status = await self.check_for_updates()
@@ -525,6 +844,7 @@ class Plugin:
     async def get_pairing_status(self) -> dict:
         """Check if dongle is in pairing mode"""
         pairing_path = None
+        observed_identity = None
         try:
             pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
             if not pairing_paths:
@@ -535,7 +855,27 @@ class Plugin:
                     "error": _dongle_unavailable_message(),
                 }
 
+            if len(pairing_paths) != 1:
+                return {
+                    "available": False,
+                    "pairing": False,
+                    "error": "Multiple pairing interfaces detected.",
+                    "recovery_available": False,
+                }
             pairing_path = pairing_paths[0]
+            interface = os.path.realpath(os.path.dirname(pairing_path))
+            if blocker := _pairing_blocker(interface):
+                self._invalidate_recovery()
+                return {
+                    "available": False,
+                    "pairing": False,
+                    "error": blocker,
+                    "recovery_available": False,
+                }
+            try:
+                observed_identity = _usb_device_identity(os.path.dirname(interface))
+            except (OSError, ValueError):
+                pass
             with open(pairing_path, "r") as f:
                 status = f.read().strip()
                 decky.logger.info(f"Pairing status from hardware: '{status}'")
@@ -562,7 +902,8 @@ class Plugin:
                 "available": False,
                 "pairing": False,
                 "error": _pairing_error(e),
-                "recovery_available": self._record_pairing_error(e, pairing_path),
+                "recovery_available": observed_identity is not None
+                and self._record_pairing_error(e, pairing_path, observed_identity),
             }
 
     async def get_controllers(self) -> dict:
@@ -590,6 +931,7 @@ class Plugin:
             decky.logger.error(f"Error reading controllers: {e}")
             return {"error": str(e)}
 
+    @observed_operation
     async def identify_controller(self, client_id: str) -> dict:
         """Play a short rumble on a currently connected wireless gamepad."""
         import fcntl
@@ -655,12 +997,12 @@ class Plugin:
         """Check if the kernel has changed since last install and emit event if so"""
         try:
             # Get current kernel version
-            current_kernel = subprocess.run(
-                ["uname", "-r"], capture_output=True, text=True, env=get_clean_env()
-            ).stdout.strip()
+            current_kernel = os.uname().release
 
             # Read saved kernel version
-            settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp")
+            settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR")
+            if not settings_dir:
+                return
             kernel_file = os.path.join(settings_dir, "installed_kernel_version")
 
             if os.path.exists(kernel_file):
@@ -685,11 +1027,11 @@ class Plugin:
         """Save current kernel version to settings"""
         try:
             if version is None:
-                version = subprocess.run(
-                    ["uname", "-r"], capture_output=True, text=True, env=get_clean_env()
-                ).stdout.strip()
+                version = os.uname().release
 
-            settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp")
+            settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR")
+            if not settings_dir:
+                return
             os.makedirs(settings_dir, exist_ok=True)
             kernel_file = os.path.join(settings_dir, "installed_kernel_version")
 
@@ -704,7 +1046,9 @@ class Plugin:
     # Pairing Methods
     # =========================================================================
 
-    def _record_pairing_error(self, error: OSError, pairing_path: str | None) -> bool:
+    def _record_pairing_error(
+        self, error: OSError, pairing_path: str | None, observed_identity=None
+    ) -> bool:
         if error.errno not in {errno.EPROTO, errno.EREMOTEIO} or pairing_path is None:
             return False
         interface = os.path.realpath(os.path.dirname(pairing_path))
@@ -716,12 +1060,35 @@ class Plugin:
             self._recovery_identity = None
             self._recovery_error = None
             return False
+        if observed_identity is not None and observed_identity != identity:
+            return False
         self._recovery_interface = interface
         self._recovery_identity = identity
+        self._recovery_sleep_offset = runtime.sleep_offset()
         self._recovery_error = _pairing_error(error)
+        if hasattr(self, "_diagnostic_wakeup"):
+            key = (identity, error.errno)
+            last = self._last_diagnostic_fault
+            now = time.monotonic()
+            if last is None or key != last[0] or now - last[1] >= 60:
+                self._last_diagnostic_fault = (key, now)
+                self._diagnostic_fault = dict(
+                    status="failed",
+                    subsystem="pairing",
+                    errno=error.errno,
+                    timestamp=diagnostics.timestamp(),
+                    inode=identity[1],
+                    bus=identity[2],
+                    device=identity[3],
+                )
+                self._diagnostic_wakeup.set()
         return True
 
     def _recovery_matches(self, interface: str) -> bool:
+        observed = getattr(self, "_recovery_sleep_offset", None)
+        if observed is not None and runtime.sleep_offset() - observed > 1:
+            self._invalidate_recovery()
+            return False
         interface = os.path.realpath(interface)
         if interface != getattr(self, "_recovery_interface", None):
             return False
@@ -733,8 +1100,16 @@ class Plugin:
             decky.logger.error(f"Could not verify adapter for recovery: {e}")
             return False
 
-    async def refresh_dongle(self) -> dict:
+    @observed_operation
+    async def refresh_dongle(
+        self, expected_adapter: dict | None = None, bind_only: bool = False
+    ) -> dict:
         """Retry xone on one adapter, reconnecting only a failed interface."""
+        if bind_only and expected_adapter is None:
+            return {
+                "success": False,
+                "error": "Check the adapter again before connecting.",
+            }
         if getattr(self, "_refresh_in_progress", False):
             return {
                 "success": False,
@@ -763,6 +1138,20 @@ class Plugin:
             device = devices[0]
             identity = _usb_device_identity(device)
             name = os.path.basename(device)
+            product = diagnostics.read(Path(device) / "idProduct").lower()
+            current = {
+                "port": name,
+                "product": product,
+                "bus": int(identity[2]),
+                "device": int(identity[3]),
+                "inode": identity[1],
+            }
+            if expected_adapter is not None and current != expected_adapter:
+                return {
+                    "success": False,
+                    "code": "ADAPTER_CHANGED",
+                    "error": "The selected adapter changed. Check adapter health again.",
+                }
             if not re.fullmatch(r"\d+-\d+(?:\.\d+)*", name):
                 raise ValueError("Invalid USB adapter identity")
             interfaces = glob.glob(os.path.join(device, f"{name}:*"))
@@ -787,6 +1176,12 @@ class Plugin:
             driver_path = os.path.join(interface, "driver")
             xone_driver = os.path.realpath(os.path.dirname(XONE_DRIVER_BIND))
             bound = os.path.lexists(driver_path)
+            if bind_only and bound:
+                return {
+                    "success": False,
+                    "code": "ADAPTER_CHANGED",
+                    "error": "A driver is already connected. No changes made.",
+                }
             if bound and (
                 os.path.realpath(driver_path) != xone_driver
                 or not self._recovery_matches(interface)
@@ -808,102 +1203,254 @@ class Plugin:
                 with open(path, "w") as f:
                     f.write(interface_name)
 
+            sleep_offset = runtime.sleep_offset()
+
+            def verify_device():
+                if bind_only:
+                    # A detached driver can return while the confirmation is open.
+                    # Never promote a bind request into a disconnect and rebind.
+                    dev = Path(device)
+                    config = diagnostics.read(dev / "bConfigurationValue")
+                    if (
+                        not config.isdigit()
+                        or int(config) == 0
+                        or not interface_name.startswith(f"{name}:{config}.")
+                        or diagnostics.read(dev / "authorized") != "1"
+                        or diagnostics.read(Path(interface) / "authorized") != "1"
+                    ):
+                        raise ValueError(
+                            "USB configuration changed. Check the adapter again."
+                        )
+                if (
+                    devices != _dongle_usb_devices()
+                    or identity != _usb_device_identity(device)
+                    or product != diagnostics.read(Path(device) / "idProduct").lower()
+                    or glob.glob(os.path.join(device, f"{name}:*")) != [interface]
+                    or os.path.dirname(os.path.realpath(interface))
+                    != os.path.realpath(device)
+                    or runtime.sleep_offset() - sleep_offset > 1
+                ):
+                    raise ValueError(
+                        "USB adapter or sleep state changed during recovery"
+                    )
+
             def reconnect_interface():
+                def verify_no_clients():
+                    try:
+                        clients = diagnostics.read(Path(interface) / "active_clients")
+                    except FileNotFoundError:
+                        pass  # Older drivers only expose the GIP tree.
+                    else:
+                        if not _wireless_clients_idle(clients):
+                            raise ValueError(
+                                "Cannot confirm zero active wireless clients."
+                            )
+                    for adapter in Path(interface).iterdir():
+                        if re.fullmatch(r"gip\d+", adapter.name) and any(
+                            re.fullmatch(r"gip\d+\.\d+", client.name)
+                            for client in adapter.iterdir()
+                        ):
+                            raise ValueError(
+                                "A GIP client is present. Disconnect it before refreshing."
+                            )
+
+                verify_device()
+                verify_no_clients()
+                if not hasattr(self, "_recovery_budget"):
+                    self._recovery_budget = runtime.RecoveryBudget(
+                        getattr(self, "_state_dir", None)
+                    )
+
+                def reserve_attempt():
+                    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    key = f"{name}/{identity[0]}/{identity[1]}/{identity[2]}/{identity[3]}"
+                    return self._recovery_budget.reserve(
+                        key, boot, time.clock_gettime(time.CLOCK_BOOTTIME)
+                    )
+
                 if bound:
                     # Only this identified xone interface may be disconnected.
                     if os.path.realpath(
                         driver_path
                     ) != xone_driver or not self._recovery_matches(interface):
                         raise ValueError("Adapter driver changed")
+                    wait = reserve_attempt()
+                    if wait:
+                        return wait, None
+                    verify_device()
+                    verify_no_clients()
+                    if _pairing_blocker(interface):
+                        raise ValueError(
+                            "Check adapter initialization before refreshing."
+                        )
+                    if (
+                        not self._recovery_matches(interface)
+                        or os.path.realpath(driver_path) != xone_driver
+                    ):
+                        raise ValueError("Adapter binding changed before disconnect")
                     write_driver_control(XONE_DRIVER_UNBIND)
                     if (
                         devices != _dongle_usb_devices()
                         or identity != _usb_device_identity(device)
                     ):
                         raise ValueError("USB adapter changed after driver disconnect")
-                if os.path.lexists(driver_path):
-                    if os.path.realpath(driver_path) != xone_driver:
-                        raise ValueError("Another driver claimed the adapter")
                 else:
-                    write_driver_control(XONE_DRIVER_BIND)
+                    wait = reserve_attempt()
+                    if wait:
+                        return wait, None
+                verify_device()
+                verify_no_clients()
+                if os.path.lexists(driver_path):
+                    raise ValueError(
+                        "Cannot verify that the interface is unbound before reconnecting"
+                    )
+                started = time.monotonic()
+                write_driver_control(XONE_DRIVER_BIND)
+                return 0, started
 
-            await asyncio.to_thread(reconnect_interface)
+            wait, started = await asyncio.to_thread(reconnect_interface)
+            if wait:
+                return {
+                    "success": False,
+                    "code": "RECOVERY_COOLDOWN",
+                    "retry_after_seconds": wait,
+                    "error": f"Adapter refresh budget reached. Check diagnostics and wait {wait} seconds before retrying.",
+                }
 
-            for attempt in range(36):
+            self._operation["stage"] = "verifying"
+            target = Path(interface)
+
+            def check_binding(elapsed):
+                verify_device()
                 if (
-                    os.path.exists(os.path.join(interface, "pairing"))
-                    and os.path.realpath(driver_path) == xone_driver
+                    os.path.lexists(driver_path)
+                    and os.path.realpath(driver_path) != xone_driver
                 ):
-                    return {
-                        "success": True,
-                        "message": "The xone driver reconnected to the adapter. Try pairing again; if the USB error returns, unplug and reconnect the Xbox adapter itself.",
-                    }
-                if attempt < 35:
+                    raise ValueError("Another driver took the interface")
+                if os.path.realpath(driver_path) != xone_driver:
+                    return None
+                init = diagnostics.initialization(target)
+                if init is None:
+                    if (
+                        elapsed < LEGACY_SETTLE_SECONDS
+                        or not (target / "pairing").exists()
+                    ):
+                        return None
+                elif (
+                    init["code"] in ("INIT_PENDING", "INIT_STOPPING")
+                    and elapsed < REFRESH_TIMEOUT_SECONDS
+                ):
+                    return None
+                result = diagnostics.refresh_result(
+                    target, current, started, diagnostics.command
+                )
+                verify_device()
+                if os.path.realpath(driver_path) != xone_driver:
+                    raise ValueError("Adapter binding changed during verification")
+                return result
+
+            for attempt in range(REFRESH_TIMEOUT_SECONDS + 1):
+                result = await asyncio.to_thread(check_binding, attempt)
+                if result is not None:
+                    if result["code"] == "REFRESH_INIT_FAILED":
+                        self._invalidate_recovery()
+                    return result
+                if attempt < REFRESH_TIMEOUT_SECONDS:
                     await asyncio.sleep(1)
             return {
                 "success": False,
                 "error": "The adapter is still not detected by xone. Unplug and reconnect the Xbox adapter itself and check the kernel logs.",
             }
-        except (OSError, ValueError) as e:
+        except ValueError as e:
+            return {"success": False, "code": "REFRESH_STOPPED", "error": str(e)}
+        except OSError as e:
             decky.logger.error(f"Could not refresh Xbox wireless adapter: {e}")
             return {
                 "success": False,
+                "errno": getattr(e, "errno", None),
                 "error": f"Adapter refresh failed: {e}. Unplug and reconnect the Xbox adapter itself and try again.",
             }
         finally:
             self._refresh_in_progress = False
 
+    async def _set_pairing(self, enabled: bool) -> dict:
+        path = identity = None
+        try:
+            path, identity = await asyncio.to_thread(_pairing_target)
+
+            def write():
+                if _pairing_target() != (path, identity):
+                    raise ValueError("Adapter changed before pairing")
+                # Pin the sysfs attribute before the last identity check. Do not
+                # create or truncate an attribute if the interface disappears.
+                with open(
+                    path,
+                    "w",
+                    opener=lambda name, _: os.open(name, os.O_WRONLY | os.O_NOFOLLOW),
+                ) as f:
+                    current = os.stat(path, follow_symlinks=False)
+                    opened = os.fstat(f.fileno())
+                    if not os.path.samestat(current, opened) or _pairing_target() != (
+                        path,
+                        identity,
+                    ):
+                        raise ValueError("Adapter changed before pairing")
+                    f.write("1" if enabled else "0")
+
+            await asyncio.to_thread(write)
+            if enabled:
+                self._invalidate_recovery()
+            return {"success": True}
+        except (OSError, ValueError) as e:
+            recovery = False
+            if isinstance(e, OSError) and path is not None:
+                try:
+                    if _pairing_target() == (path, identity):
+                        recovery = self._record_pairing_error(e, path, identity)
+                except (OSError, ValueError):
+                    pass
+            return {
+                "success": False,
+                "error": _pairing_error(e) if isinstance(e, OSError) else str(e),
+                "errno": getattr(e, "errno", None),
+                "recovery_available": recovery,
+            }
+
+    @observed_operation
     async def enable_pairing(self) -> dict:
-        """Enable pairing mode on the dongle"""
-        path = None
-        try:
-            pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
-            if not pairing_paths:
-                return {"success": False, "error": _dongle_unavailable_message()}
+        return await self._set_pairing(True)
 
-            for path in pairing_paths:
-                with open(path, "w") as f:
-                    f.write("1")
-
-            decky.logger.info("Pairing mode enabled")
-            self._recovery_interface = None
-            self._recovery_identity = None
-            self._recovery_error = None
-            return {"success": True}
-        except OSError as e:
-            decky.logger.error(f"Error enabling pairing: {e}")
-            return {
-                "success": False,
-                "error": _pairing_error(e),
-                "recovery_available": self._record_pairing_error(e, path),
-            }
-
+    @observed_operation
     async def disable_pairing(self) -> dict:
-        """Disable pairing mode on the dongle"""
-        path = None
-        try:
-            pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
-            if not pairing_paths:
-                return {"success": False, "error": _dongle_unavailable_message()}
-
-            for path in pairing_paths:
-                with open(path, "w") as f:
-                    f.write("0")
-
-            decky.logger.info("Pairing mode disabled")
-            return {"success": True}
-        except OSError as e:
-            decky.logger.error(f"Error disabling pairing: {e}")
-            return {
-                "success": False,
-                "error": _pairing_error(e),
-                "recovery_available": self._record_pairing_error(e, path),
-            }
+        return await self._set_pairing(False)
 
     # =========================================================================
     # Installation Methods
     # =========================================================================
 
+    @observed_operation
+    async def verify_drivers(self) -> dict:
+        """Read installed driver evidence without invoking install or repair."""
+        helper = _diagnostic_script.with_name("xone_maintenance.py")
+        try:
+            result = await runtime.run(
+                ["/usr/bin/python3", "-I", "-B", str(helper), "verify"],
+                timeout=30,
+                limit=4096,
+                env=MAINTENANCE_ENV,
+                pass_fds=(self._mutation_fd,) if self._mutation_fd is not None else (),
+            )
+        except subprocess.TimeoutExpired:
+            return {"success": False, "error": "Driver check timed out."}
+        if result.returncode:
+            return {
+                "success": False,
+                "error": result.stderr.strip().removeprefix("Maintenance stopped: ")
+                or "Driver check unavailable.",
+            }
+        return {"success": True, "message": result.stdout.strip()}
+
+    @observed_operation
     async def install_drivers(self) -> dict:
         """Install xone and xpad-noone drivers"""
         try:
@@ -919,28 +1466,18 @@ class Plugin:
                 return {"success": False, "error": "Install script not found"}
 
             # Run install script with clean environment
-            result = subprocess.run(
-                ["bash", install_script],
-                capture_output=True,
-                text=True,
+            result = await runtime.run(
+                ["/usr/bin/bash", install_script],
+                pass_fds=(self._mutation_fd,) if self._mutation_fd is not None else (),
                 timeout=600,  # 10 minute timeout
-                env=get_clean_env(),
+                env=MAINTENANCE_ENV,
             )
-
-            # Check for reboot required (exit code 100)
-            if result.returncode == 100 or "REBOOT_REQUIRED" in result.stdout:
-                decky.logger.info("Kernel upgraded, reboot required")
-                return {
-                    "success": False,
-                    "reboot_required": True,
-                    "message": "Kernel has been upgraded to match headers. Please reboot and try again.",
-                    "output": result.stdout,
-                }
 
             if result.returncode != 0:
                 decky.logger.error(f"Install failed: {result.stderr}")
                 return {
                     "success": False,
+                    "returncode": result.returncode,
                     "error": result.stderr or result.stdout or "Installation failed",
                     "output": result.stdout,
                 }
@@ -949,14 +1486,27 @@ class Plugin:
             await self._save_kernel_version()
 
             decky.logger.info("Driver installation completed successfully")
-            return {"success": True, "output": result.stdout}
+            return {
+                "success": True,
+                "output": result.stdout,
+                "message": (
+                    result.stdout.strip().splitlines()[-1]
+                    if result.stdout.strip()
+                    else None
+                ),
+            }
 
         except subprocess.TimeoutExpired:
-            return {"success": False, "error": "Installation timed out (10 minutes)"}
+            return {
+                "success": False,
+                "code": "COMMAND_TIMEOUT",
+                "error": "Installation timed out. Check the current driver and filesystem state before retrying.",
+            }
         except Exception as e:
             decky.logger.error(f"Error during installation: {e}")
             return {"success": False, "error": str(e)}
 
+    @observed_operation
     async def uninstall_drivers(self) -> dict:
         """Uninstall xone and xpad-noone drivers"""
         try:
@@ -972,33 +1522,107 @@ class Plugin:
                 return {"success": False, "error": "Uninstall script not found"}
 
             # Run uninstall script with clean environment
-            result = subprocess.run(
-                ["bash", uninstall_script],
-                capture_output=True,
-                text=True,
+            result = await runtime.run(
+                ["/usr/bin/bash", uninstall_script],
+                pass_fds=(self._mutation_fd,) if self._mutation_fd is not None else (),
                 timeout=300,  # 5 minute timeout
-                env=get_clean_env(),
+                env=MAINTENANCE_ENV,
             )
 
             if result.returncode != 0:
                 decky.logger.error(f"Uninstall failed: {result.stderr}")
                 return {
                     "success": False,
+                    "returncode": result.returncode,
                     "error": result.stderr or "Uninstallation failed",
                     "output": result.stdout,
                 }
 
-            # Clear saved kernel version
-            settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp")
-            kernel_file = os.path.join(settings_dir, "installed_kernel_version")
-            if os.path.exists(kernel_file):
-                os.remove(kernel_file)
+            settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR")
+            if settings_dir:
+                (Path(settings_dir) / "installed_kernel_version").unlink(
+                    missing_ok=True
+                )
 
             decky.logger.info("Driver uninstallation completed successfully")
-            return {"success": True, "output": result.stdout}
+            return {
+                "success": True,
+                "output": result.stdout,
+                "message": (
+                    result.stdout.strip().splitlines()[-1]
+                    if result.stdout.strip()
+                    else None
+                ),
+            }
 
         except subprocess.TimeoutExpired:
-            return {"success": False, "error": "Uninstallation timed out (5 minutes)"}
+            return {
+                "success": False,
+                "code": "COMMAND_TIMEOUT",
+                "error": "Uninstallation timed out. Check the current driver and filesystem state before retrying.",
+            }
         except Exception as e:
             decky.logger.error(f"Error during uninstallation: {e}")
             return {"success": False, "error": str(e)}
+
+    async def _execute_operation(self, method, args, kwargs, state):
+        start = time.monotonic()
+        recording = getattr(self, "_diagnostic_recorder", None) is not None
+        outcome = {"status": "outcome_unknown"}
+        try:
+            if recording:
+                await self._observe(method.__name__, "before", state["id"])
+            if getattr(self, "_closing", False):
+                result = {
+                    "success": False,
+                    "code": "PLUGIN_UNLOADING",
+                    "error": "Plugin unloaded before the operation started.",
+                }
+            else:
+                state["stage"] = "running"
+                result = await method(self, *args, **kwargs)
+            outcome["status"] = "succeeded" if result.get("success") else "failed"
+            if (
+                result.get("reboot_required")
+                or result.get("code") == "DRIVER_BOUND_UNVERIFIED"
+            ):
+                outcome["status"] = "waiting_for_operator"
+            elif result.get("code") in ("COMMAND_TIMEOUT", "REFRESH_UNCONFIRMED"):
+                outcome["status"] = "outcome_unknown"
+            elif result.get("code") == "PLUGIN_UNLOADING":
+                outcome["status"] = "interrupted"
+            if isinstance(result.get("code"), str):
+                outcome["code"] = result["code"]
+            for field in ("errno", "returncode", "retry_after_seconds"):
+                if isinstance(result.get(field), int):
+                    outcome[field] = result[field]
+            return result
+        except Exception as e:
+            decky.logger.error(f"{method.__name__} failed: {e}")
+            return {"success": False, "error": str(e), "code": "OUTCOME_UNKNOWN"}
+        finally:
+            try:
+                state["stage"] = "verifying"
+                outcome["duration_ms"] = round((time.monotonic() - start) * 1000)
+                if recording:
+                    await self._observe(method.__name__, "after", state["id"], outcome)
+            finally:
+                state.update(
+                    stage=outcome["status"],
+                    finished=diagnostics.timestamp(),
+                    duration_ms=outcome["duration_ms"],
+                    outcome=dict(outcome),
+                )
+                if self._mutation_fd is not None:
+                    os.close(self._mutation_fd)
+                    self._mutation_fd = None
+
+    async def get_operation_status(self):
+        state = getattr(self, "_operation", None)
+        task = getattr(self, "_mutation", None)
+        return {
+            "schema_version": 1,
+            "active": task is not None and not task.done(),
+            "operation": dict(state) if state else None,
+            "lifecycle_revision": getattr(self, "_lifecycle_revision", None),
+        }
