@@ -1,6 +1,8 @@
 # Xone Driver Manager for Steam Deck
 
-An independent, AI-assisted fork of [SavageCore's Decky plugin](https://github.com/SavageCore/xone-decky-plugin). This branch shows Xbox Wireless adapter status, numbered controllers and batteries. Bluetooth controllers do not count toward the adapter total. Advanced mode adds controller identification, diagnostics and driver checks.
+**What changed?** This fork of [SavageCore's Decky plugin](https://github.com/SavageCore/xone-decky-plugin) adds a compact adapter and battery view, connection diagnostics, read-only driver checks and an optional [experimental driver](https://github.com/MaxwellMetzner/xone/tree/steam-deck-reliability).
+
+**Why a fork?** I used AI to generate code and chose to maintain and test these changes here instead of submitting an upstream pull request.
 
 **RC2 is a preview.** If your Xbox adapter already works, keep its driver. Installing a plugin ZIP changes the panel. Driver installation is a separate, privileged action.
 
@@ -19,6 +21,8 @@ Both files use the same plugin name and replace each other. Neither bundles a ke
 2. Download the chosen plugin ZIP and `SHA256SUMS` from the same release. In Desktop Mode, run `sha256sum -c --ignore-missing SHA256SUMS` in their folder. Confirm the chosen ZIP specifically says `OK`. Keep the ZIP intact. GitHub's automatic source archives cannot be installed in Decky.
 3. In Gaming Mode open Decky settings, enable Developer Mode under General and use the Developer option to install a plugin from a ZIP file. Choose the verified file. Reopen **Xone Driver Manager**.
 4. With existing drivers, select **Advanced > Drivers > Verify drivers**. Test buttons in Steam and check the controller row and battery. Stop here if your driver works. A different ZIP never switches an existing driver automatically.
+
+The panel counts only controllers connected through the Xbox Wireless adapter. Bluetooth controllers are excluded. Open **Advanced** to identify a numbered controller or inspect connection diagnostics.
 
 ## Install the experimental driver on a clean test system
 
