@@ -1,13 +1,15 @@
 {
   "name": "xone-decky-plugin",
-  "version": "0.3.3",
+  "version": "0.4.0-rc.2",
+  "xoneUpdateChannel": "development",
   "description": "Decky Loader plugin to manage xone and xpad-noone drivers on Steam Deck",
   "type": "module",
   "scripts": {
+    "test": "bash scripts/test.sh",
     "build": "rollup -c",
     "watch": "rollup -c -w",
     "package": "decky plugin build .",
-    "setup:decky": "curl -L -o ~/.local/bin/decky https://github.com/SteamDeckHomebrew/cli/releases/latest/download/decky-linux-x86_64 && chmod +x ~/.local/bin/decky",
+    "setup:decky": "bash scripts/setup-decky.sh",
     "deploy": "bash scripts/deploy.sh",
     "crop-screenshots": "node scripts/crop-screenshots.js",
     "version": "node scripts/sync-version.js",
@@ -55,5 +57,8 @@
   "lint-staged": {
     "**/*.{js,ts,tsx}": "ts-standard --fix",
     "**/*.py": "black"
-  }
+  },
+  "contributors": [
+    "MaxwellMetzner (independent fork)"
+  ]
 }

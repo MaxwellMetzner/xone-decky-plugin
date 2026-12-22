@@ -2,15 +2,15 @@
 
 set -euo pipefail
 
-PLUGIN_REPO="${XONE_PLUGIN_REPO:-MaxwellMetzner/xone-decky-plugin}"
 DECKY_INSTALL_URL="${DECKY_INSTALL_URL:-https://github.com/SteamDeckHomebrew/decky-installer/releases/latest/download/user_install_script.sh}"
 HOME_DIR="${XONE_REPAIR_HOME:-$HOME}"
 PLUGINS_DIR="$HOME_DIR/homebrew/plugins"
-PLUGIN_DIR="$PLUGINS_DIR/xone-driver-manager"
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xone-repair.XXXXXX")"
 REBOOT_REQUIRED=0
+ORIGINAL_READONLY="unknown"
 
 cleanup() {
+    restore_readonly
     rm -rf "$TEMP_DIR"
 }
 trap cleanup EXIT
@@ -52,64 +52,69 @@ ensure_decky() {
         fail "Decky Loader is still unavailable after installation."
 }
 
-latest_plugin_url() {
-    local release_json
-    release_json="$(
-        curl -fLsS --retry 3 \
-            "https://api.github.com/repos/$PLUGIN_REPO/releases/latest"
-    )"
-    python3 -c '
-import json
-import sys
-
-release = json.load(sys.stdin)
-for asset in release.get("assets", []):
-    name = asset.get("name", "")
-    if name.startswith("xone-driver-manager-") and name.endswith(".zip"):
-        print(asset["browser_download_url"])
-        raise SystemExit(0)
-raise SystemExit("No xone-driver-manager ZIP found in the latest release")
-' <<<"$release_json"
+restore_readonly() {
+    if [ "$ORIGINAL_READONLY" = "enabled" ]; then
+        sudo steamos-readonly enable
+    fi
 }
 
-install_latest_plugin() {
-    local plugin_url
-    plugin_url="$(latest_plugin_url)"
-    [ -n "$plugin_url" ] || fail "Could not determine the latest plugin download."
+repair_packages() {
+    local kernel_pkg kernel_version header_target
+    ORIGINAL_READONLY="$(steamos-readonly status 2>/dev/null || echo unknown)"
+    kernel_pkg="$(cat "/usr/lib/modules/$(uname -r)/pkgbase" 2>/dev/null || true)"
+    [ -n "$kernel_pkg" ] ||
+        fail "Could not identify the package owning the running kernel."
+    read -r kernel_pkg kernel_version < <(pacman -Q "$kernel_pkg")
+    header_target="${kernel_pkg}-headers=${kernel_version}"
 
-    log "Downloading the latest Xone Driver Manager release..."
-    curl -fL --retry 3 "$plugin_url" -o "$TEMP_DIR/plugin.zip"
-    bsdtar -tf "$TEMP_DIR/plugin.zip" >/dev/null
+    if [ "$ORIGINAL_READONLY" = "enabled" ]; then
+        log "Temporarily disabling SteamOS filesystem protection..."
+        sudo steamos-readonly disable
+    fi
 
-    sudo mkdir -p "$PLUGINS_DIR"
-    log "Replacing the existing Xone Driver Manager installation..."
-    python3 - "$PLUGINS_DIR" <<'PY' | while IFS= read -r existing; do
+    if ! sudo pacman-key --list-keys >/dev/null 2>&1; then
+        sudo pacman-key --init
+    fi
+    sudo pacman-key --populate archlinux holo
+
+    log "Restoring build packages and exact running-kernel headers..."
+    sudo pacman -S --needed --noconfirm gcc make dkms "$header_target"
+    restore_readonly
+    ORIGINAL_READONLY="unknown"
+}
+
+find_plugin_dir() {
+    python3 - "$PLUGINS_DIR" <<'PY'
 import json
 import pathlib
 import sys
 
 plugins_dir = pathlib.Path(sys.argv[1])
+matches = []
 for manifest in plugins_dir.glob("*/plugin.json"):
     try:
         if json.loads(manifest.read_text()).get("name") == "Xone Driver Manager":
-            print(manifest.parent)
+            matches.append(manifest.parent)
     except (OSError, ValueError):
         continue
+if len(matches) != 1:
+    raise SystemExit("Expected exactly one Xone Driver Manager plugin installation")
+print(matches[0])
 PY
-        [ -n "$existing" ] && sudo rm -rf -- "$existing"
-    done
-
-    sudo rm -rf "$PLUGIN_DIR"
-    sudo mkdir -p "$PLUGIN_DIR"
-    sudo bsdtar -xpf "$TEMP_DIR/plugin.zip" -C "$PLUGIN_DIR" --strip-components=1
-    [ -x "$PLUGIN_DIR/defaults/scripts/install.sh" ] ||
-        fail "The downloaded plugin does not contain its driver installer."
 }
 
 repair_drivers() {
+    local plugin_dir installer
+    plugin_dir="$(find_plugin_dir)" ||
+        fail "Xone Driver Manager is missing. Reinstall the verified plugin ZIP first."
+    installer="$plugin_dir/scripts/install.sh"
+    [ -f "$installer" ] ||
+        fail "The installed plugin does not contain its driver maintenance helper."
+
+    repair_packages
     log "Restoring packages and installing xone for $(uname -r)..."
     local status=0
-    sudo bash "$PLUGIN_DIR/defaults/scripts/install.sh" || status=$?
+    sudo bash "$installer" || status=$?
     if [ "$status" -eq 100 ]; then
         REBOOT_REQUIRED=1
         return 0
@@ -125,13 +130,12 @@ restart_decky() {
 main() {
     ensure_not_root
     require_command curl
+    require_command pacman
     require_command python3
-    require_command bsdtar
     require_command sudo
     require_command systemctl
 
     ensure_decky
-    install_latest_plugin
     repair_drivers
     restart_decky
 

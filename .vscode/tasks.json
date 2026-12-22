@@ -18,11 +18,11 @@
             "problemMatcher": []
         },
         {
-            "label": "Deploy",
+            "label": "Device transaction help",
             "type": "shell",
             "group": "none",
-            "detail": "Build and push the plugin to the Steam Deck configured in .env",
-            "command": "pnpm run deploy",
+            "detail": "Show options for operator-approved Steam Deck transactions",
+            "command": "bash scripts/deploy.sh --help",
             "problemMatcher": []
         }
     ]

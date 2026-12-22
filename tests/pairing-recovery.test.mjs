@@ -18,6 +18,7 @@ test('pairing or status errors can offer recovery even when the adapter is avail
 test('successful status and pairing updates clear recovery while reported errors retain it', () => {
   assert.equal(updatePairingRecovery(false, { kind: 'status', recovery_available: true }), true)
   assert.equal(updatePairingRecovery(true, { kind: 'status', error: 'EPROTO', recovery_available: false }), true)
+  assert.equal(updatePairingRecovery(true, { kind: 'status', available: false, error: 'Initializing', recovery_available: false }), false)
   assert.equal(updatePairingRecovery(true, { kind: 'status' }), false)
   assert.equal(updatePairingRecovery(true, { kind: 'status', recovery_available: false }), false)
   assert.equal(updatePairingRecovery(true, { kind: 'pairing', success: true }), false)

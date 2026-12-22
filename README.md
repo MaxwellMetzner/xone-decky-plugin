@@ -1,160 +1,67 @@
-![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/MaxwellMetzner/xone-decky-plugin/shellcheck.yml?style=for-the-badge&label=ShellCheck)
-![Black](https://img.shields.io/github/actions/workflow/status/MaxwellMetzner/xone-decky-plugin/black.yml?style=for-the-badge&label=Black)
-![JS/TS Standard Style](https://img.shields.io/badge/code%20style-standard-brightgreen?style=for-the-badge)
+# Xone Driver Manager for Steam Deck
 
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/MaxwellMetzner/xone-decky-plugin/total?style=for-the-badge)
+**What changed?** This fork of [SavageCore's Decky plugin](https://github.com/SavageCore/xone-decky-plugin) adds a compact adapter and battery view, connection diagnostics, read-only driver checks and an optional [experimental driver](https://github.com/MaxwellMetzner/xone/tree/steam-deck-reliability).
 
-# Xone Driver Manager - Decky Plugin
+**Why a fork?** I used AI to generate code and chose to maintain and test these changes here instead of submitting an upstream pull request.
 
-A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin to install and manage the [xone](https://github.com/MaxwellMetzner/xone) Linux kernel driver for Xbox One and Xbox Series X|S accessories.
+**RC2 is a preview.** If your Xbox adapter already works, keep its driver. Installing a plugin ZIP changes the panel. Driver installation is a separate, privileged action.
 
-xone is a modern replacement for xpad, aiming to be compatible with Microsoft's Game Input Protocol (GIP). Installing xone will disable the xpad kernel driver. If you still use Xbox or Xbox 360 peripherals, this plugin also installs [xpad-noone](https://github.com/forkymcforkface/xpad-noone) as a replacement for xpad.
+## Pick one ZIP
 
-The upstream xone installer also blacklists and may unload `mt76x2u`, which can
-affect other USB Wi-Fi devices that use that driver.
+| File in the [fork's releases](https://github.com/MaxwellMetzner/xone-decky-plugin/releases) | Driver used for a new installation |
+| --- | --- |
+| `xone-decky-0.4.0-rc.2-upstream.zip` | [dlundqvist/xone](https://github.com/dlundqvist/xone/tree/80d3cfa58ecef6324110281f17b01abd40393601) at `80d3cfa58ece`. Recommended for the panel trial with existing drivers. |
+| `xone-decky-0.4.0-rc.2-experimental.zip` | [MaxwellMetzner/xone](https://github.com/MaxwellMetzner/xone/tree/530281fff8687cd42bf3e15ba948e2c81c33e256) at `530281fff868`. For a clean, recoverable test system only. |
 
-## Features
+Both files use the same plugin name and replace each other. Neither bundles a kernel module. Both use the same pinned [xpad-noone](https://github.com/forkymcforkface/xpad-noone). Source and firmware downloads require internet. Updates are manual. Before a release is posted, see [the build guide](https://github.com/MaxwellMetzner/xone-decky-plugin/blob/steam-deck-reliability/RELEASING.md).
 
-- **One-click driver installation** - Install the xone and xpad-noone drivers directly from Gaming Mode
-- **Easy uninstallation** - Remove drivers cleanly with a single click
-- **Pairing mode control** - Enable/disable dongle pairing mode without leaving Gaming Mode
-- **Wireless controller status** - See connected gamepads, coarse battery levels and firmware versions, and identify a controller with a short rumble
-- **SteamOS update detection** - Automatically notifies you when drivers need reinstalling after a system update
-- **Persistent messages** - Keep installation errors, reboot instructions, and diagnostic output visible until dismissed
+## Install the panel
 
-## Screenshots
+1. Keep a known-good plugin ZIP and a backup of its settings. Make sure you can use the Deck's built-in controls. This plugin runs as root. Review the [Decky safety guide](https://github.com/SteamDeckHomebrew/wiki/blob/main/user-guide/plugin-safety.md).
+2. Download the chosen plugin ZIP and `SHA256SUMS` from the same release. In Desktop Mode, run `sha256sum -c --ignore-missing SHA256SUMS` in their folder. Confirm the chosen ZIP specifically says `OK`. Keep the ZIP intact. GitHub's automatic source archives cannot be installed in Decky.
+3. In Gaming Mode open Decky settings, enable Developer Mode under General and use the Developer option to install a plugin from a ZIP file. Choose the verified file. Reopen **Xone Driver Manager**.
+4. With existing drivers, select **Advanced > Drivers > Verify drivers**. Test buttons in Steam and check the controller row and battery. Stop here if your driver works. A different ZIP never switches an existing driver automatically.
 
-|               Not Installed                |              Installing              |             Installed              |            Pairing             |
-| :----------------------------------------: | :----------------------------------: | :--------------------------------: | :----------------------------: |
-| ![Not Installed](assets/not-installed.png) | ![Installing](assets/installing.png) | ![Installed](assets/installed.png) | ![Pairing](assets/pairing.png) |
+The panel counts only controllers connected through the Xbox Wireless adapter. Bluetooth controllers are excluded. Open **Advanced** to identify a numbered controller or inspect connection diagnostics.
 
-## Installation
+## Repair after a SteamOS update
 
-> [!NOTE]
-> The Decky store does not accept plugins that disable read-only so you must install manually. See [the PR](https://github.com/SteamDeckHomebrew/decky-plugin-database/pull/968#pullrequestreview-3730477839) for more information.
+SteamOS updates can remove or invalidate Decky Loader, DKMS and kernel modules.
+Keep `xone-steam-deck-repair.desktop` on the Deck's Desktop after its initial
+installation. After an update:
 
-1. Download the `.zip` from the latest [fork release](https://github.com/MaxwellMetzner/xone-decky-plugin/releases/latest) page.
-2. Open the Decky settings and navigate to **Developer**.
-3. Click **Install Plugin from ZIP File**.
-4. Select the downloaded `.zip` file.
+1. Double-click **Repair Xone after SteamOS Update** in Desktop Mode.
+2. The launcher restores Decky Loader if its service is missing, then runs the
+   installed plugin's verified driver maintenance helper for the running
+   kernel.
+3. Reboot and rerun the launcher only if the helper reports that a kernel or
+   headers change requires it.
 
-### Updates
+The launcher intentionally remains a manual action because repair requires sudo,
+network access and privileged kernel changes. Do not run it automatically at
+boot. If Decky is already healthy, opening **Advanced > Drivers** and choosing
+the existing repair or verification action is sufficient for driver-only
+maintenance.
 
-Since this plugin is not on the Decky Store, you won't get automatic updates through the store/Decky Loader.
+The published `upstream` panel is the recommended recovery profile when the
+currently installed driver is upstream. Do not use the experimental ZIP to
+migrate a working installation.
 
-The plugin includes a built-in update system. When a release from this fork is
-detected, a button allows the update to be downloaded and installed from within
-Decky. The Quick Access Menu refreshes to apply the change.
+## Install the experimental driver on a clean test system
 
-The updater installs releases from this fork rather than replacing the customized
-build with an upstream release.
+**Live install and rollback are unverified.** Use a spare x86-64 SteamOS installation with no existing xone or xpad-noone, a tested restorable system backup and independent local controls. Keep a route to recovery that works without the dock or Wi-Fi. Leave a working Deck on its current driver.
 
-### Building from Source
+1. Start with the experimental ZIP above. Have matching running-kernel headers, DKMS, GCC, make, curl and bsdtar installed. The helper leaves missing OS packages for separate review. If a prerequisite or conflict blocks installation, stop. Do not disable safeguards or force-unload drivers.
+2. Outside a game, open **Advanced > Drivers > Driver options**. Look for **Experimental xone installer** and **Install drivers**. If the label is missing or you see **Repair drivers**, stop. Repair cannot migrate a stock installation.
+3. Read the confirmation. Installation may temporarily disable filesystem protection, fetch pinned driver source and Microsoft firmware, build and load modules through DKMS and blacklist xpad and mt76x2u. This can affect older controllers and USB Wi-Fi. Confirm only if prepared for those changes. Wait for completion.
+4. Run **Verify drivers**. Expect `Installed xone: experimental (530281fff868)`. Check `dkms status` for the running kernel and `cat /sys/module/xone_dongle/version` for `530281fff868` on the loaded module. Confirm actual controller input through Xbox Wireless, then check sleep and wake. Record unexpected behavior before trying recovery.
 
-Building requires the [Decky CLI](https://github.com/SteamDeckHomebrew/cli) and Docker (or Podman).
+If maintenance stops or returns an unexpected version, keep the error and diagnostics. Avoid repeated retries. Restore the known-good system backup if necessary. Reinstalling the previous plugin ZIP only restores the panel. It cannot undo kernel, firmware or configuration changes.
 
-1. Clone the repository
-2. Run `pnpm install` to install dependencies
-3. Run `pnpm setup:decky` once to install the Decky CLI
-4. Run `pnpm package` to build and package the plugin - the `.zip` is written to `out/`
-5. Transfer the `.zip` file to your Steam Deck and follow the manual installation steps above, or copy `.env.example` to `.env`, fill in your Deck's IP, SSH key and deck user password (needed for the remote `sudo` steps even though SSH login uses a key), and run `pnpm deploy` to build and push it directly
+## Evidence and limitations
 
-> [!NOTE]
-> Because this plugin requests the `root` flag, Decky Loader re-chowns its install directory back to `root` whenever the plugin reloads (a security measure so an unprivileged user can't tamper with code that runs as root) - including via its live-reload file watcher, which can race an unprivileged copy. `pnpm deploy` (`scripts/deploy.sh`) sidesteps this by uploading the zip as `deck` and extracting it as `root` on the Deck directly, the same approach the official [decky-plugin-template](https://github.com/SteamDeckHomebrew/decky-plugin-template)'s VS Code tasks use, rather than using `decky plugin deploy`'s built-in unprivileged rsync.
+A previous panel build with the stock driver passed input, gameplay and a short sleep/wake test. Some longer sleeps left the radio unavailable despite a bound USB interface. Check the controller's connection type first. If the adapter remains unavailable, leave the game and reconnect only the Xbox adapter. Software USB reset was withdrawn after a shared dock disconnected.
 
-VS Code tasks (`.vscode/tasks.json`) are also provided for the above via **Terminal → Run Task**.
+The experimental driver changes USB request handling, startup, teardown and resume cleanup. Desktop tests and a kernel build do not establish a wake fix or latency improvement. Neither RC2 ZIP has been tested on hardware.
 
-## Usage
-
-1. Open Quick Access Menu (⋯ button)
-2. Navigate to the Decky tab (plug icon)
-3. Click on "Xone Driver Manager"
-4. Click **Install Drivers** to install the drivers
-
-Messages and instructions remain in the plugin until dismissed, and are saved
-in browser storage when available. Installation messages can include expandable
-diagnostic output, including package manager errors. **Dismiss** permanently
-removes the message when storage is available.
-
-### Pairing a Controller to the Dongle
-
-1. Click the toggle to enable pairing mode (dongle LED will blink)
-2. Hold the pairing button on your Xbox controller until the Xbox logo blinks rapidly
-3. The controller will connect automatically
-4. Disable pairing mode after successful connection
-
-If changing pairing mode reports a USB communication error, the plugin keeps
-the reconnect instruction visible for that adapter even if its status can
-still be read. Unplug and reconnect the Xbox adapter itself, then try pairing
-again. The plugin does not automatically toggle pairing as a health check:
-pairing changes the adapter's radio state, and reading status alone does not
-prove that the adapter is working.
-
-If the adapter is unavailable, **Refresh adapter** retries the xone driver on a
-single recognized, unbound Xbox adapter interface. After a USB communication error,
-it can also disconnect and reconnect xone on the same adapter; this can disconnect
-its Xbox controllers. It does not reset or power-cycle the adapter, dock, or
-other USB devices, and does not unbind another driver. This is not a physical
-power cycle and may not fix a USB protocol error. If Linux cannot identify the
-adapter (for example, because USB enumeration failed), refresh cannot reach it.
-Unplug and reconnect the Xbox adapter itself, leaving the dock and other USB
-devices connected. Try another port if needed. A lit adapter does not prove that
-the xone driver is communicating with it. If the problem persists, inspect the
-current boot's kernel messages in Desktop Mode:
-
-```bash
-journalctl -k -b --no-pager | grep -Ei 'xone|firmware|usb|xhci|hub|hid-steam'
-```
-
-Review the output before sharing it. USB errors can have several causes, including
-shared dock or hub problems; a driver reinstall or reboot is not guaranteed to fix
-them, and other devices may still be affected by such problems.
-
-### Connected Controllers
-
-The wireless controller list refreshes while the plugin is open. Controller numbers reflect the current list order and can change after reconnecting; they are not permanent identities. The underlying `gip` names are temporary driver identifiers, not model or pairing numbers. **Detect** plays a short rumble; it requires force feedback to be enabled in the xone driver. Battery level and firmware are shown as `Unknown` when the driver does not report them. Battery levels are coarse categories, not percentages.
-
-The driver does not expose a reliable mapping from each gamepad to the dongle's power-off slots, so individual power-off is not offered. Firmware is displayed without an update warning because the driver does not provide authoritative model-specific latest versions.
-
-## After SteamOS Updates
-
-When SteamOS updates, Decky and DKMS-built kernel modules can be removed or stop
-matching the running kernel. The maintainable recovery path is:
-
-1. Keep `xone-steam-deck-repair.desktop` on the Deck's Desktop. Download it once
-   from the latest plugin release and mark it as executable/trusted in Desktop
-   Mode.
-2. After an OS update, double-click the launcher. It:
-   - leaves a working Decky Loader untouched;
-   - restores Decky with the official installer when its service is missing;
-   - installs the latest plugin ZIP;
-   - repairs DKMS, kernel headers and both drivers using the same idempotent
-     installer as the in-game panel;
-   - restarts Decky Loader.
-3. Reboot if the installer reports that the kernel or headers changed.
-
-The Desktop launcher downloads the repair script from the latest release each
-time, so the launcher itself normally does not need updating. The script is
-idempotent: it can be rerun safely if a package install or download was
-interrupted. It intentionally remains a manual action because it needs sudo and
-internet access and may replace kernel modules.
-
-Do not run the repair at boot. If Decky still starts normally after an update,
-the plugin's **Install / Reinstall** button is the shorter in-game recovery path
-and does not need the Desktop launcher.
-
-## Requirements
-
-- [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) installed
-- Xbox One or Series controller (wired) or Xbox Wireless Adaptor for Windows (wireless)
-
-## Credits
-
-- [xone](https://github.com/dlundqvist/xone) - Modern Linux kernel driver for Xbox One and Xbox Series X|S accessories
-- [xpad-noone](https://github.com/forkymcforkface/xpad-noone) - xpad replacement for legacy Xbox/Xbox 360 peripherals
-- [Original install script](https://github.com/SavageCore/xone-steam-deck-installer) - My script this plugin is based on
-- [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) - The plugin framework
-
-## License
-
-BSD-3-Clause License - See [LICENSE](LICENSE) for details.
+The plugin retains the [BSD 3-Clause license](https://github.com/MaxwellMetzner/xone-decky-plugin/blob/steam-deck-reliability/LICENSE). The [driver fork](https://github.com/MaxwellMetzner/xone/tree/steam-deck-reliability) retains its own GPL license and upstream history from dlundqvist and medusalix. This work is independent of those maintainers, Valve and Decky. Keep feedback about this build in the forks.

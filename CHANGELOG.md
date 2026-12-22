@@ -2,9 +2,22 @@
 
 ### Unreleased
 
- - Repair a stale `dkms` package record when SteamOS removed the executable, and report missing DKMS with actionable installation guidance instead of a raw `ENOENT` error
- - Add a persistent Desktop launcher that restores Decky, the plugin and xone drivers after SteamOS updates
- - Keep automatic plugin updates on the MaxwellMetzner fork release channel
+- Merge the Steam Deck reliability panel, diagnostics and pinned driver profiles into `main`.
+- Add a manual Desktop repair launcher for restoring Decky and repairing the installed driver after SteamOS updates.
+
+### 0.4.0-rc.2
+
+- Distinguish controllers on this adapter from controllers using other connections.
+- Build separate upstream and experimental installers. Verify the installed xone version and block automatic switches between driver families.
+- Include the experimental driver source, build manifest and checksums alongside the two plugin ZIPs. Updates are manual.
+
+### 0.4.0-rc.1
+
+- Show adapter status, numbered controllers and battery levels in a compact view. Open one Advanced section at a time.
+- Surface connection issues and offer a read-only status check. Only offer driver attachment for a recognized, detached adapter.
+- Add diagnostic history, report export and read-only driver verification. Keep driver changes behind confirmation.
+- Withdraw USB reset after a shared dock disconnect. A failed wake can still require physically reconnecting the Xbox adapter.
+- Keep in-panel upstream updates disabled. The package contains no experimental kernel modules. Driver repair and removal still need hardware validation.
 
 ### 0.3.3
 

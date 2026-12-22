@@ -1,11 +1,11 @@
 {
     "name": "Xone Driver Manager",
-    "author": "SavageCore",
+    "author": "SavageCore / MaxwellMetzner fork",
     "flags": [
         "root"
     ],
     "api_version": 1,
-    "version": "0.3.3",
+    "version": "0.4.0-rc.2",
     "publish": {
         "tags": [
             "controller",
@@ -13,7 +13,6 @@
             "drivers",
             "xone"
         ],
-        "description": "Modern Xbox controller driver (xone) management with legacy support (xpad-noone) for Steam Deck.",
-        "image": "https://raw.githubusercontent.com/MaxwellMetzner/xone-decky-plugin/main/assets/installed.png"
+        "description": "Independent AI-assisted fork for Steam Deck. Manual updates only."
     }
 }
