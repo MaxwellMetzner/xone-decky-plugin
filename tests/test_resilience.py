@@ -88,10 +88,42 @@ class PairingRecoveryTests(unittest.TestCase):
                 args, 0, stdout="old-kernel: installed", stderr=""
             )
 
-        with patch.object(main.subprocess, "run", side_effect=run):
+        with (
+            patch.object(main.shutil, "which", return_value="/usr/bin/dkms"),
+            patch.object(main.subprocess, "run", side_effect=run),
+        ):
             result = asyncio.run(main.Plugin().get_install_status())
         self.assertFalse(result["fully_installed"])
         self.assertTrue(all("-k" in call for call in calls if call[0] == "dkms"))
+
+    def test_missing_dkms_has_actionable_status_without_raw_errno(self):
+        with (
+            patch.object(main.shutil, "which", return_value=None),
+            patch.object(main.subprocess, "run") as run,
+        ):
+            result = asyncio.run(main.Plugin().get_install_status())
+        self.assertFalse(result["fully_installed"])
+        self.assertIn("SteamOS update", result["error"])
+        self.assertIn("Install / Reinstall", result["error"])
+        self.assertNotIn("Errno", result["error"])
+        run.assert_not_called()
+
+    def test_update_check_uses_fork_release_channel(self):
+        plugin = main.Plugin()
+        response = subprocess.CompletedProcess(
+            [], 0, stdout='{"tag_name":"v0.3.3","assets":[]}', stderr=""
+        )
+        with (
+            patch.object(
+                plugin,
+                "get_install_status",
+                new=AsyncMock(return_value={"version": "0.3.3"}),
+            ),
+            patch.object(main.subprocess, "run", return_value=response) as run,
+        ):
+            result = asyncio.run(plugin.check_for_updates())
+        self.assertFalse(result["update_available"])
+        self.assertIn("MaxwellMetzner/xone-decky-plugin", run.call_args.args[0][-1])
 
     def test_kernel_change_is_not_hidden_when_current_kernel_has_no_driver(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -523,6 +555,104 @@ class DongleRefreshTests(unittest.TestCase):
         self.assertEqual(attempts, 35)
 
 
+class SteamDeckRepairTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = (
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                / "Git"
+                / "bin"
+                / "bash.exe"
+            )
+            if git_bash.exists():
+                bash = str(git_bash)
+        if not bash:
+            raise unittest.SkipTest("bash is unavailable")
+        cls.bash = bash
+        cls.script = (
+            Path(__file__).resolve().parents[1]
+            / "scripts"
+            / "steam-deck-repair.sh"
+        )
+
+    def test_repair_replaces_plugin_and_runs_driver_installer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            home_dir = root / "home"
+            home_dir.mkdir()
+            calls = root / "calls"
+
+            commands = {
+                "id": '#!/bin/bash\necho 1000\n',
+                "systemctl": (
+                    "#!/bin/bash\n"
+                    'echo "systemctl $*" >> "$CALLS"\n'
+                    'if [ "$1" = is-active ]; then exit 0; fi\n'
+                ),
+                "curl": (
+                    "#!/bin/bash\n"
+                    'echo "curl $*" >> "$CALLS"\n'
+                    'if [[ "$*" == *api.github.com* ]]; then\n'
+                    '  echo \'{"assets":[{"name":"xone-driver-manager-v1.zip",'
+                    '"browser_download_url":"https://example.test/plugin.zip"}]}\'\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'output=""\n'
+                    'while [ "$#" -gt 0 ]; do\n'
+                    '  if [ "$1" = -o ]; then output="$2"; break; fi\n'
+                    '  shift\n'
+                    "done\n"
+                    ': > "$output"\n'
+                ),
+                "bsdtar": (
+                    "#!/bin/bash\n"
+                    'echo "bsdtar $*" >> "$CALLS"\n'
+                    'if [ "$1" = -tf ]; then exit 0; fi\n'
+                    'destination=""\n'
+                    'while [ "$#" -gt 0 ]; do\n'
+                    '  if [ "$1" = -C ]; then destination="$2"; break; fi\n'
+                    '  shift\n'
+                    "done\n"
+                    'mkdir -p "$destination/defaults/scripts"\n'
+                    'printf "#!/bin/bash\\necho driver-installer-ran\\n" > '
+                    '"$destination/defaults/scripts/install.sh"\n'
+                    'chmod +x "$destination/defaults/scripts/install.sh"\n'
+                ),
+                "sudo": '#!/bin/bash\n"$@"\n',
+            }
+            for name, content in commands.items():
+                command = bin_dir / name
+                command.write_text(content)
+                command.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+            env["HOME"] = str(home_dir)
+            env["XONE_REPAIR_HOME"] = str(home_dir)
+            env["CALLS"] = str(calls)
+            if os.name == "nt":
+                env["XONE_REPAIR_HOME"] = (
+                    "/c/"
+                    + str(home_dir).replace("\\", "/")[3:]
+                )
+                env["CALLS"] = "/c/" + str(calls).replace("\\", "/")[3:]
+
+            result = subprocess.run(
+                [self.bash, str(self.script)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("driver-installer-ran", result.stdout)
+        self.assertIn("Repair complete", result.stdout)
+
+
 class InstallerRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -634,6 +764,20 @@ XPAD_NOONE_LOCAL_REPO="$XONE_TEST_DIR/xpad-repo"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("gpg failure", result.stderr)
 
+    def test_package_repair_reinstalls_dkms_when_executable_is_missing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.run_script(
+                'pacman() { if [ "$1" = "-Sg" ]; then return 0; fi; '
+                'if [ "$1" = "-Qq" ]; then return 0; fi; '
+                'if [ "$1" = "-S" ]; then return 0; fi; }\n'
+                'command() { if [ "$1" = "-v" ] && [ "$2" = "dkms" ]; then '
+                'return 1; fi; builtin command "$@"; }\n'
+                "install_packages\n",
+                Path(temp),
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Installing packages: dkms", result.stdout)
+
     def test_kernel_upgrade_preserves_pacman_error(self):
         with tempfile.TemporaryDirectory() as temp:
             result = self.run_script(
@@ -653,8 +797,9 @@ XPAD_NOONE_LOCAL_REPO="$XONE_TEST_DIR/xpad-repo"
                 "restore_readonly() { echo readonly-restored; }\n"
                 "init_pacman() { :; }\n"
                 "fix_fakeroot_conf() { :; }\n"
-                "install_linux_headers() { :; }\n"
                 "install_packages() { :; }\n"
+                "check_dkms() { :; }\n"
+                "install_linux_headers() { :; }\n"
                 "setup_xone_repo() { :; }\n"
                 "setup_xpad_noone_repo() { :; }\n"
                 "install_xone() { echo REBOOT_REQUIRED; return 100; }\n"

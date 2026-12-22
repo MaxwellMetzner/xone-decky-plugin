@@ -159,7 +159,8 @@ install_packages() {
     local packages_to_install=()
     
     for package in "${REQUIRED_PACKAGES[@]}"; do
-        if ! pacman -Qs "^${package}$" >/dev/null 2>&1; then
+        if ! pacman -Qq "$package" >/dev/null 2>&1 ||
+            { [ "$package" = "dkms" ] && ! command -v dkms >/dev/null 2>&1; }; then
             packages_to_install+=("$package")
         fi
     done
@@ -168,7 +169,7 @@ install_packages() {
     local base_devel_packages
     base_devel_packages=$(pacman -Sg base-devel 2>/dev/null | cut -d ' ' -f 2)
     for package in $base_devel_packages; do
-        if ! pacman -Qs "^${package}$" >/dev/null 2>&1; then
+        if ! pacman -Qq "$package" >/dev/null 2>&1; then
             packages_to_install+=("$package")
         fi
     done
@@ -178,6 +179,16 @@ install_packages() {
         pacman -S "${packages_to_install[@]}" --noconfirm >/dev/null
     else
         log_info "All required packages already installed"
+    fi
+}
+
+# Verify dependency installation before invoking xone's or xpad-noone's
+# DKMS-based installers.
+check_dkms() {
+    if ! command -v dkms >/dev/null 2>&1; then
+        log_error "DKMS is still unavailable after package installation."
+        log_error "SteamOS packages may need to be refreshed; retry after a reboot if the package manager upgraded the system."
+        return 1
     fi
 }
 
@@ -382,9 +393,10 @@ main() {
     # Fix fakeroot issue
     fix_fakeroot_conf
     
-    # Install dependencies
-    install_linux_headers
+    # Install DKMS and build tools before any driver inspection or installation.
     install_packages
+    check_dkms
+    install_linux_headers
     
     # Set up repositories
     setup_xone_repo

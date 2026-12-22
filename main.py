@@ -17,6 +17,9 @@ XONE_LOCAL_REPO = "/home/deck/repos/xone"
 XPAD_NOONE_LOCAL_REPO = "/home/deck/repos/xpad-noone"
 XONE_REMOTE_REPO = "https://github.com/dlundqvist/xone"
 XPAD_NOONE_REMOTE_REPO = "https://github.com/forkymcforkface/xpad-noone"
+PLUGIN_RELEASE_API = (
+    "https://api.github.com/repos/MaxwellMetzner/xone-decky-plugin/releases/latest"
+)
 XPAD_NOONE_VERSION = "1.0"
 DONGLE_PAIRING_GLOB = "/sys/bus/usb/drivers/xone-dongle/*/pairing"
 USB_DEVICE_GLOB = "/sys/bus/usb/devices/*/idVendor"
@@ -232,50 +235,59 @@ class Plugin:
         xone_installed = False
         xpad_installed = False
         error = None
-        try:
-            env = get_clean_env()
-
-            current_kernel = subprocess.run(
-                ["uname", "-r"], capture_output=True, text=True, env=env, check=True
-            ).stdout.strip()
-            xone_result = subprocess.run(
-                ["dkms", "status", "-m", "xone", "-k", current_kernel],
-                capture_output=True,
-                text=True,
-                env=env,
+        env = get_clean_env()
+        if shutil.which("dkms", path=env["PATH"]) is None:
+            error = (
+                "DKMS is missing. This can happen after a SteamOS update. "
+                "Select Install / Reinstall to restore the required packages and drivers."
             )
-            xpad_result = subprocess.run(
-                ["dkms", "status", "-m", "xpad-noone", "-k", current_kernel],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
+            decky.logger.warning(error)
+        else:
+            try:
+                current_kernel = subprocess.run(
+                    ["uname", "-r"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=True,
+                ).stdout.strip()
+                xone_result = subprocess.run(
+                    ["dkms", "status", "-m", "xone", "-k", current_kernel],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                xpad_result = subprocess.run(
+                    ["dkms", "status", "-m", "xpad-noone", "-k", current_kernel],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
 
-            for result in (xone_result, xpad_result):
-                if result.returncode != 0:
-                    raise RuntimeError(result.stderr.strip() or "dkms status failed")
+                for status in (xone_result, xpad_result):
+                    if status.returncode != 0:
+                        raise RuntimeError(
+                            status.stderr.strip() or "dkms status failed"
+                        )
 
-            # Log the results for debugging
-            decky.logger.info(
-                f"dkms status xone: stdout='{xone_result.stdout.strip()}' stderr='{xone_result.stderr.strip()}' rc={xone_result.returncode}"
-            )
-            decky.logger.info(
-                f"dkms status xpad-noone: stdout='{xpad_result.stdout.strip()}' stderr='{xpad_result.stderr.strip()}' rc={xpad_result.returncode}"
-            )
+                # Log the results for debugging
+                decky.logger.info(
+                    f"dkms status xone: stdout='{xone_result.stdout.strip()}' stderr='{xone_result.stderr.strip()}' rc={xone_result.returncode}"
+                )
+                decky.logger.info(
+                    f"dkms status xpad-noone: stdout='{xpad_result.stdout.strip()}' stderr='{xpad_result.stderr.strip()}' rc={xpad_result.returncode}"
+                )
 
-            # Check for "installed" in the output (more reliable than just checking if non-empty)
-            xone_installed = "installed" in xone_result.stdout.lower()
-            xpad_installed = "installed" in xpad_result.stdout.lower()
+                # Check for "installed" in the output (more reliable than just checking if non-empty)
+                xone_installed = "installed" in xone_result.stdout.lower()
+                xpad_installed = "installed" in xpad_result.stdout.lower()
 
-            decky.logger.info(
-                f"Install status: xone={xone_installed}, xpad={xpad_installed}"
-            )
-        except Exception as e:
-            # dkms missing (e.g. SteamOS update wiped the rootfs) means the
-            # drivers aren't installed - that's a legitimate, expected state,
-            # not a reason to fall back to a fake version.
-            decky.logger.error(f"Error checking dkms status: {e}")
-            error = str(e)
+                decky.logger.info(
+                    f"Install status: xone={xone_installed}, xpad={xpad_installed}"
+                )
+            except Exception as e:
+                decky.logger.error(f"Error checking dkms status: {e}")
+                error = str(e)
 
         result = {
             "xone_installed": xone_installed,
@@ -359,7 +371,7 @@ class Plugin:
 
             # Fetch latest release from GitHub
             # Use curl to avoid SSL issues and handle environment cleaning
-            url = "https://api.github.com/repos/SavageCore/xone-decky-plugin/releases/latest"
+            url = PLUGIN_RELEASE_API
             result = subprocess.run(
                 ["curl", "-s", "-H", "Accept: application/vnd.github.v3+json", url],
                 capture_output=True,

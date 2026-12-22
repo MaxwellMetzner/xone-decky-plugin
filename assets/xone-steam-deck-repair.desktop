@@ -1,0 +1,9 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=Repair Xone after SteamOS Update
+Comment=Restore Decky and reinstall Xone drivers after a SteamOS update
+Icon=system-software-update
+Terminal=true
+Categories=Utility;
+Exec=sh -c "repair=/home/deck/.cache/xone-steam-deck-repair.sh; mkdir -p /home/deck/.cache; if curl -fL --retry 3 https://github.com/MaxwellMetzner/xone-decky-plugin/releases/latest/download/xone-steam-deck-repair.sh -o $repair; then bash $repair; else echo 'Could not download the Xone repair script. Check the network connection and try again.'; fi; printf '\nPress Enter to close...'; read -r"

@@ -1,12 +1,12 @@
-![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/SavageCore/xone-decky-plugin/shellcheck.yml?style=for-the-badge&label=ShellCheck)
-![Black](https://img.shields.io/github/actions/workflow/status/SavageCore/xone-decky-plugin/black.yml?style=for-the-badge&label=Black)
+![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/MaxwellMetzner/xone-decky-plugin/shellcheck.yml?style=for-the-badge&label=ShellCheck)
+![Black](https://img.shields.io/github/actions/workflow/status/MaxwellMetzner/xone-decky-plugin/black.yml?style=for-the-badge&label=Black)
 ![JS/TS Standard Style](https://img.shields.io/badge/code%20style-standard-brightgreen?style=for-the-badge)
 
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/SavageCore/xone-decky-plugin/total?style=for-the-badge)
+![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/MaxwellMetzner/xone-decky-plugin/total?style=for-the-badge)
 
 # Xone Driver Manager - Decky Plugin
 
-A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin to install and manage the [xone](https://github.com/dlundqvist/xone) Linux kernel driver for Xbox One and Xbox Series X|S accessories.
+A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin to install and manage the [xone](https://github.com/MaxwellMetzner/xone) Linux kernel driver for Xbox One and Xbox Series X|S accessories.
 
 xone is a modern replacement for xpad, aiming to be compatible with Microsoft's Game Input Protocol (GIP). Installing xone will disable the xpad kernel driver. If you still use Xbox or Xbox 360 peripherals, this plugin also installs [xpad-noone](https://github.com/forkymcforkface/xpad-noone) as a replacement for xpad.
 
@@ -33,7 +33,7 @@ affect other USB Wi-Fi devices that use that driver.
 > [!NOTE]
 > The Decky store does not accept plugins that disable read-only so you must install manually. See [the PR](https://github.com/SteamDeckHomebrew/decky-plugin-database/pull/968#pullrequestreview-3730477839) for more information.
 
-1. Download the `.zip` from the latest [releases](https://github.com/SavageCore/xone-decky-plugin/releases/latest) page.
+1. Download the `.zip` from the latest [fork release](https://github.com/MaxwellMetzner/xone-decky-plugin/releases/latest) page.
 2. Open the Decky settings and navigate to **Developer**.
 3. Click **Install Plugin from ZIP File**.
 4. Select the downloaded `.zip` file.
@@ -42,9 +42,12 @@ affect other USB Wi-Fi devices that use that driver.
 
 Since this plugin is not on the Decky Store, you won't get automatic updates through the store/Decky Loader.
 
-Starting with version 0.3.0, the plugin includes a built-in auto-update system. When a new release is detected, a button will appear allowing you to download and install the update seamlessly. The Quick Access Menu will briefly refresh to apply the changes.
+The plugin includes a built-in update system. When a release from this fork is
+detected, a button allows the update to be downloaded and installed from within
+Decky. The Quick Access Menu refreshes to apply the change.
 
-The updater installs releases from the original upstream repository. Applying an upstream update to a customized build can replace its changes.
+The updater installs releases from this fork rather than replacing the customized
+build with an upstream release.
 
 ### Building from Source
 
@@ -115,7 +118,30 @@ The driver does not expose a reliable mapping from each gamepad to the dongle's 
 
 ## After SteamOS Updates
 
-When SteamOS updates, kernel modules are often removed. The plugin will detect this and show a notification prompting you to reboot and reinstall the drivers. Click **Reinstall Drivers** to restore functionality once you have rebooted.
+When SteamOS updates, Decky and DKMS-built kernel modules can be removed or stop
+matching the running kernel. The maintainable recovery path is:
+
+1. Keep `xone-steam-deck-repair.desktop` on the Deck's Desktop. Download it once
+   from the latest plugin release and mark it as executable/trusted in Desktop
+   Mode.
+2. After an OS update, double-click the launcher. It:
+   - leaves a working Decky Loader untouched;
+   - restores Decky with the official installer when its service is missing;
+   - installs the latest plugin ZIP;
+   - repairs DKMS, kernel headers and both drivers using the same idempotent
+     installer as the in-game panel;
+   - restarts Decky Loader.
+3. Reboot if the installer reports that the kernel or headers changed.
+
+The Desktop launcher downloads the repair script from the latest release each
+time, so the launcher itself normally does not need updating. The script is
+idempotent: it can be rerun safely if a package install or download was
+interrupted. It intentionally remains a manual action because it needs sudo and
+internet access and may replace kernel modules.
+
+Do not run the repair at boot. If Decky still starts normally after an update,
+the plugin's **Install / Reinstall** button is the shorter in-game recovery path
+and does not need the Desktop launcher.
 
 ## Requirements
 

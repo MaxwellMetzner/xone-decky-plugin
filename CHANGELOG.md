@@ -1,5 +1,11 @@
 # Changelog
 
+### Unreleased
+
+ - Repair a stale `dkms` package record when SteamOS removed the executable, and report missing DKMS with actionable installation guidance instead of a raw `ENOENT` error
+ - Add a persistent Desktop launcher that restores Decky, the plugin and xone drivers after SteamOS updates
+ - Keep automatic plugin updates on the MaxwellMetzner fork release channel
+
 ### 0.3.3
 
  - Fix headers being installed for the wrong kernel package on SteamOS preview/beta builds (e.g. `-drm-exec`), causing an unbreakable DKMS "kernel headers mismatch" reboot loop ([xone-steam-deck-installer#1](https://github.com/SavageCore/xone-steam-deck-installer/issues/1)). Kernel package is now derived from the actual running kernel via `pkgbase` instead of guessing the latest installed `linux-neptune-N`

@@ -17,7 +17,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SavageCore/xone-decky-plugin.git"
+    "url": "git+https://github.com/MaxwellMetzner/xone-decky-plugin.git"
   },
   "keywords": [
     "decky",
@@ -30,9 +30,9 @@
   "author": "SavageCore",
   "license": "BSD-3-Clause",
   "bugs": {
-    "url": "https://github.com/SavageCore/xone-decky-plugin/issues"
+    "url": "https://github.com/MaxwellMetzner/xone-decky-plugin/issues"
   },
-  "homepage": "https://github.com/SavageCore/xone-decky-plugin#readme",
+  "homepage": "https://github.com/MaxwellMetzner/xone-decky-plugin#readme",
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
     "@decky/ui": "^4.12.0",

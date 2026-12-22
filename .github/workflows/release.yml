@@ -37,13 +37,22 @@ jobs:
       - name: Add version to zip name
         run: mv out/*.zip out/xone-driver-manager-${{ github.ref_name }}.zip
 
+      - name: Add Steam Deck repair launcher
+        run: |
+          cp scripts/steam-deck-repair.sh out/xone-steam-deck-repair.sh
+          cp assets/xone-steam-deck-repair.desktop out/xone-steam-deck-repair.desktop
+          chmod +x out/xone-steam-deck-repair.sh
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
-          files: out/*.zip
+          files: |
+            out/*.zip
+            out/xone-steam-deck-repair.sh
+            out/xone-steam-deck-repair.desktop
           generate_release_notes: true
           body: |
-            See [CHANGELOG.md](https://github.com/SavageCore/xone-decky-plugin/blob/main/CHANGELOG.md) for full release history.
+            See [CHANGELOG.md](https://github.com/MaxwellMetzner/xone-decky-plugin/blob/main/CHANGELOG.md) for full release history.
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
 
