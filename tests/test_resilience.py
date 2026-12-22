@@ -572,9 +572,7 @@ class SteamDeckRepairTests(unittest.TestCase):
             raise unittest.SkipTest("bash is unavailable")
         cls.bash = bash
         cls.script = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "steam-deck-repair.sh"
+            Path(__file__).resolve().parents[1] / "scripts" / "steam-deck-repair.sh"
         )
 
     def test_repair_replaces_plugin_and_runs_driver_installer(self):
@@ -587,7 +585,7 @@ class SteamDeckRepairTests(unittest.TestCase):
             calls = root / "calls"
 
             commands = {
-                "id": '#!/bin/bash\necho 1000\n',
+                "id": "#!/bin/bash\necho 1000\n",
                 "systemctl": (
                     "#!/bin/bash\n"
                     'echo "systemctl $*" >> "$CALLS"\n'
@@ -604,7 +602,7 @@ class SteamDeckRepairTests(unittest.TestCase):
                     'output=""\n'
                     'while [ "$#" -gt 0 ]; do\n'
                     '  if [ "$1" = -o ]; then output="$2"; break; fi\n'
-                    '  shift\n'
+                    "  shift\n"
                     "done\n"
                     ': > "$output"\n'
                 ),
@@ -615,7 +613,7 @@ class SteamDeckRepairTests(unittest.TestCase):
                     'destination=""\n'
                     'while [ "$#" -gt 0 ]; do\n'
                     '  if [ "$1" = -C ]; then destination="$2"; break; fi\n'
-                    '  shift\n'
+                    "  shift\n"
                     "done\n"
                     'mkdir -p "$destination/defaults/scripts"\n'
                     'printf "#!/bin/bash\\necho driver-installer-ran\\n" > '
@@ -635,10 +633,7 @@ class SteamDeckRepairTests(unittest.TestCase):
             env["XONE_REPAIR_HOME"] = str(home_dir)
             env["CALLS"] = str(calls)
             if os.name == "nt":
-                env["XONE_REPAIR_HOME"] = (
-                    "/c/"
-                    + str(home_dir).replace("\\", "/")[3:]
-                )
+                env["XONE_REPAIR_HOME"] = "/c/" + str(home_dir).replace("\\", "/")[3:]
                 env["CALLS"] = "/c/" + str(calls).replace("\\", "/")[3:]
 
             result = subprocess.run(
@@ -713,6 +708,24 @@ XPAD_NOONE_LOCAL_REPO="$XONE_TEST_DIR/xpad-repo"
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("firmware-checked", result.stdout)
+
+    def test_xone_installer_is_called_without_unsupported_release_flag(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            installer = root / "repo" / "install.sh"
+            installer.parent.mkdir(parents=True)
+            installer.write_text(
+                "#!/bin/bash\n"
+                'if [ "$#" -ne 0 ]; then echo "unexpected:$*" >&2; exit 2; fi\n'
+            )
+            installer.chmod(0o755)
+            firmware = root / "repo" / "install" / "firmware.sh"
+            firmware.parent.mkdir(parents=True)
+            firmware.write_text("#!/bin/bash\n")
+            firmware.chmod(0o755)
+            result = self.run_script("dkms() { return 1; }\ninstall_xone\n", root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("unexpected:", result.stderr)
 
     def test_autoload_configuration_is_written_when_modules_already_loaded(self):
         with tempfile.TemporaryDirectory() as temp:
