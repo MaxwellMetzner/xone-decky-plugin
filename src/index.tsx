@@ -442,6 +442,8 @@ function DriverControls (): React.ReactElement {
       const result = await identifyController(id)
       if (!result.success) {
         notify('Controller identification failed', result.error ?? 'Unknown error')
+      } else {
+        notify('Controller identified', 'A short rumble was sent to the selected controller.', 2500)
       }
     } catch (e) {
       notify('Controller identification failed', String(e))

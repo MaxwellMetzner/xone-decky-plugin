@@ -91,7 +91,9 @@ class ControllerTests(unittest.TestCase):
                 effect = main.FFEffect.from_buffer(arg)
                 self.assertEqual(effect.type, 0x50)
                 self.assertEqual(effect.id, -1)
-                self.assertEqual(effect.replay_length, 500)
+                self.assertEqual(effect.replay_length, 700)
+                self.assertEqual(effect.effect.rumble.strong_magnitude, 0xFFFF)
+                self.assertEqual(effect.effect.rumble.weak_magnitude, 0xFFFF)
                 effect.id = 3
             else:
                 self.assertEqual(arg, 3)

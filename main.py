@@ -655,7 +655,10 @@ class Plugin:
 
             # Fetch latest release from GitHub
             # Use curl to avoid SSL issues and handle environment cleaning
-            url = "https://api.github.com/repos/SavageCore/xone-decky-plugin/releases/latest"
+            url = (
+                "https://api.github.com/repos/"
+                "MaxwellMetzner/xone-decky-plugin/releases/latest"
+            )
             result = await runtime.run(
                 ["curl", "-s", "-H", "Accept: application/vnd.github.v3+json", url],
                 timeout=10,
@@ -722,7 +725,8 @@ class Plugin:
             update_status = await self.check_for_updates()
             latest_tag = update_status.get("latest_tag")
             if url != update_status.get("download_url") or not url.startswith(
-                "https://github.com/SavageCore/xone-decky-plugin/releases/download/"
+                "https://github.com/MaxwellMetzner/"
+                "xone-decky-plugin/releases/download/"
             ):
                 return {"success": False, "error": "Unrecognized release asset"}
 
@@ -968,9 +972,9 @@ class Plugin:
                 effect = FFEffect()
                 effect.type = 0x50  # FF_RUMBLE
                 effect.id = -1
-                effect.replay_length = 500
-                effect.effect.rumble.strong_magnitude = 0x8000
-                effect.effect.rumble.weak_magnitude = 0x8000
+                effect.replay_length = 700
+                effect.effect.rumble.strong_magnitude = 0xFFFF
+                effect.effect.rumble.weak_magnitude = 0xFFFF
                 data = bytearray(effect)
                 upload = (
                     (1 << 30) | (ctypes.sizeof(FFEffect) << 16) | (ord("E") << 8) | 0x80
@@ -981,7 +985,7 @@ class Plugin:
                     event = struct.pack("@llHHi", 0, 0, 0x15, effect_id, 1)
                     if os.write(fd, event) != len(event):
                         raise OSError("Could not start controller vibration")
-                    await asyncio.sleep(0.6)
+                    await asyncio.sleep(0.8)
                 finally:
                     fcntl.ioctl(
                         fd, (1 << 30) | (4 << 16) | (ord("E") << 8) | 0x81, effect_id

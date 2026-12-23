@@ -186,6 +186,88 @@ class MaintenanceTests(unittest.TestCase):
         name = "experimental" if m.EXPERIMENTAL_XONE else "upstream"
         self.assertIn(f"{name} ({m.VERSIONS['xone']})", self.driver.verify())
 
+    def test_versions_accepts_exact_reviewed_legacy_upstream_registration(self):
+        version = "0.5.8-92-ge3785d7"
+        commit = m.LEGACY_UPSTREAM_XONE[version]
+        source = self.root / "usr/src" / f"xone-{version}"
+        source.mkdir()
+        (source / ".git").mkdir()
+        rows = f"xone/{version}, {self.kernel}, x86_64: installed"
+
+        def run(*args):
+            if args[:2] == ("dkms", "status"):
+                return rows
+            if args[:3] == ("git", "-C", str(source)):
+                operation = args[3:]
+                return {
+                    ("config", "--get", "remote.origin.url"): (
+                        "https://github.com/dlundqvist/xone"
+                    ),
+                    ("describe", "--tags"): f"v{version}",
+                    ("rev-parse", "HEAD"): commit,
+                    ("status", "--porcelain"): "",
+                }[operation]
+            raise AssertionError(args)
+
+        with (
+            patch.object(m, "trusted"),
+            patch.object(self.driver, "run", side_effect=run),
+        ):
+            self.assertEqual(
+                self.driver.versions("xone"),
+                {self.kernel: (version, "installed")},
+            )
+
+    def test_versions_rejects_unknown_legacy_upstream_commit(self):
+        version = "0.5.8-92-ge3785d7"
+        source = self.root / "usr/src" / f"xone-{version}"
+        source.mkdir()
+        (source / ".git").mkdir()
+
+        def run(*args):
+            if args[:3] == ("git", "-C", str(source)):
+                operation = args[3:]
+                return {
+                    ("config", "--get", "remote.origin.url"): (
+                        "https://github.com/dlundqvist/xone"
+                    ),
+                    ("describe", "--tags"): f"v{version}",
+                    ("rev-parse", "HEAD"): "f" * 40,
+                    ("status", "--porcelain"): "",
+                }[operation]
+            raise AssertionError(args)
+
+        with (
+            patch.object(m, "trusted"),
+            patch.object(self.driver, "run", side_effect=run),
+        ):
+            self.assertFalse(self.driver.legacy_upstream("xone", version))
+
+    def test_versions_rejects_dirty_legacy_upstream_source(self):
+        version = "0.5.8-92-ge3785d7"
+        source = self.root / "usr/src" / f"xone-{version}"
+        source.mkdir()
+        (source / ".git").mkdir()
+
+        def run(*args):
+            if args[:3] == ("git", "-C", str(source)):
+                operation = args[3:]
+                return {
+                    ("config", "--get", "remote.origin.url"): (
+                        "https://github.com/dlundqvist/xone"
+                    ),
+                    ("describe", "--tags"): f"v{version}",
+                    ("rev-parse", "HEAD"): m.LEGACY_UPSTREAM_XONE[version],
+                    ("status", "--porcelain"): " M Kbuild",
+                }[operation]
+            raise AssertionError(args)
+
+        with (
+            patch.object(m, "trusted"),
+            patch.object(self.driver, "run", side_effect=run),
+        ):
+            self.assertFalse(self.driver.legacy_upstream("xone", version))
+
     def test_install_verify_no_rebuild_and_remove(self):
         self.assertIn("No Xbox adapter", self.driver.execute())
         self.assertEqual(self.protection, "enabled")

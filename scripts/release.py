@@ -69,6 +69,18 @@ def build(dest):
             manifest["artifact"] = f"xone-decky-{version}-{profile}.zip"
             shutil.copyfile(archive, assets / manifest["artifact"])
             records.append(manifest)
+        repair_assets = (
+            (
+                ROOT / "assets" / "xone-steam-deck-repair.desktop",
+                assets / "xone-steam-deck-repair.desktop",
+            ),
+            (
+                ROOT / "scripts" / "steam-deck-repair.sh",
+                assets / "xone-steam-deck-repair.sh",
+            ),
+        )
+        for source, destination in repair_assets:
+            shutil.copyfile(source, destination)
         (assets / "manifest.json").write_text(json.dumps(records, indent=2) + "\n")
         sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(assets.iterdir()))
         (assets / "SHA256SUMS").write_text(sums)

@@ -27,8 +27,10 @@ The panel counts only controllers connected through the Xbox Wireless adapter. B
 ## Repair after a SteamOS update
 
 SteamOS updates can remove or invalidate Decky Loader, DKMS and kernel modules.
-Keep `xone-steam-deck-repair.desktop` on the Deck's Desktop after its initial
-installation. After an update:
+Download `xone-steam-deck-repair.desktop` from the latest release and keep it on
+the Deck's Desktop. It downloads the current repair script from `main` each time,
+so the Desktop file does not need to be replaced for every script update. After
+an update:
 
 1. Double-click **Repair Xone after SteamOS Update** in Desktop Mode.
 2. The launcher restores Decky Loader if its service is missing, then runs the

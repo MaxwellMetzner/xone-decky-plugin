@@ -63,6 +63,9 @@ BUILD_HASHES = {
         "1.0",
     ): "f77de229fc23c12a9c85e4366c6b03030779d6a8fb472ca0e5a52dc7f971422e",
 }
+LEGACY_UPSTREAM_XONE = {
+    "0.5.8-92-ge3785d7": "e3785d761005f8287d560bc6725234c12825022f",
+}
 CAB_HASHES = {
     "02e6": "d89a72e8dc10b7c4f16d5c887fe7f54c34c22005ac1f360704d5d9462258ef32",
     "02fe": "65736a84ff4036645b8f8ec602bed91ab6353019c9cb3233decab9feec0f6f04",
@@ -353,20 +356,66 @@ class Maintenance:
                 rf"{re.escape(name)}/([^, ]+), ([^, ]+), x86_64: (installed|built)", row
             )
             require(
-                match and (name, match[1]) in BUILD_HASHES,
+                match,
                 f"Unrecognized or partial DKMS status for {name}. Inspect before retrying.",
             )
             require(match[2] not in found, f"Ambiguous {name} registration")
             found[match[2]] = (match[1], match[3])
         require(len({v for v, _ in found.values()}) <= 1, f"Multiple {name} versions")
+        for version, _status in found.values():
+            require(
+                (name, version) in BUILD_HASHES or self.legacy_upstream(name, version),
+                f"Unrecognized or partial DKMS status for {name}. Inspect before retrying.",
+            )
         return found
 
     def source(self, name, version):
         return self.root / "usr/src" / f"{name}-{version}"
 
+    def legacy_upstream(self, name, version):
+        if EXPERIMENTAL_XONE or name != "xone":
+            return False
+        expected = LEGACY_UPSTREAM_XONE.get(version)
+        if expected is None:
+            return False
+        src = self.source(name, version)
+        if not src.is_dir() or not (src / ".git").is_dir():
+            return False
+        trusted(src, True)
+        self.check_tools("git")
+        try:
+            origin = self.run(
+                "git", "-C", str(src), "config", "--get", "remote.origin.url"
+            )
+            described = self.run("git", "-C", str(src), "describe", "--tags").lstrip(
+                "v"
+            )
+            commit = self.run(
+                "git",
+                "-C",
+                str(src),
+                "rev-parse",
+                "HEAD",
+            )
+            dirty = self.run("git", "-C", str(src), "status", "--porcelain")
+        except subprocess.CalledProcessError:
+            return False
+        return (
+            origin.removesuffix(".git") == "https://github.com/dlundqvist/xone"
+            and described == version
+            and commit == expected
+            and not dirty
+        )
+
     def check_registration(self, name, version):
         src = self.source(name, version)
-        verify_source(src, name, version)
+        if (name, version) in BUILD_HASHES:
+            verify_source(src, name, version)
+        else:
+            require(
+                self.legacy_upstream(name, version),
+                f"Unrecognized {name}/{version} registration. Existing sources preserved.",
+            )
         link = self.root / "var/lib/dkms" / name / version / "source"
         trusted(link.parent, True)
         require(

@@ -59,7 +59,7 @@ restore_readonly() {
 }
 
 repair_packages() {
-    local kernel_pkg kernel_version header_target
+    local kernel_pkg kernel_version header_target headers_match=1
     ORIGINAL_READONLY="$(steamos-readonly status 2>/dev/null || echo unknown)"
     kernel_pkg="$(cat "/usr/lib/modules/$(uname -r)/pkgbase" 2>/dev/null || true)"
     [ -n "$kernel_pkg" ] ||
@@ -77,8 +77,23 @@ repair_packages() {
     fi
     sudo pacman-key --populate archlinux holo
 
-    log "Restoring build packages and exact running-kernel headers..."
-    sudo pacman -S --needed --noconfirm gcc make dkms "$header_target"
+    log "Restoring build packages..."
+    for required_tool in gcc make dkms; do
+        if ! command -v "$required_tool" >/dev/null 2>&1; then
+            log "$required_tool executable is missing; forcing package repair..."
+            sudo pacman -S --noconfirm "$required_tool"
+        fi
+    done
+
+    for required in Makefile Module.symvers include/config/kernel.release; do
+        [ -f "/usr/lib/modules/$(uname -r)/build/$required" ] || headers_match=0
+    done
+    if [ "$headers_match" -ne 1 ] ||
+        [ "$(cat "/usr/lib/modules/$(uname -r)/build/include/config/kernel.release" 2>/dev/null)" != "$(uname -r)" ]; then
+        log "Matching kernel headers are missing; forcing package repair..."
+        sudo pacman -S --noconfirm "$header_target"
+    fi
+
     restore_readonly
     ORIGINAL_READONLY="unknown"
 }

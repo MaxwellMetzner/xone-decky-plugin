@@ -4,6 +4,9 @@
 
 - Merge the Steam Deck reliability panel, diagnostics and pinned driver profiles into `main`.
 - Add a manual Desktop repair launcher for restoring Decky and repairing the installed driver after SteamOS updates.
+- Recognize the exact reviewed legacy upstream DKMS registration created by the previous installer, while rejecting dirty or unknown source trees.
+- Force-repair missing DKMS/tool/header executables after SteamOS updates and package the Desktop recovery assets with releases.
+- Increase controller identification rumble and report when the request succeeds.
 
 ### 0.4.0-rc.2
 
