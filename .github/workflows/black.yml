@@ -11,8 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check files using the black formatter
-        uses: psf/black@stable
+      - uses: actions/setup-python@v6
         with:
-          options: '--check --verbose'
-          src: '.'
+          python-version: '3.14'
+      - name: Check files using the black formatter
+        run: |
+          python -m pip install --disable-pip-version-check "black==25.1.0"
+          python -m black . --check --verbose
