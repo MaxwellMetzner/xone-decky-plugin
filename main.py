@@ -41,7 +41,14 @@ XONE_DRIVER_UNBIND = "/sys/bus/usb/drivers/xone-dongle/unbind"
 # A failed firmware load on the Deck surfaced 5.137 seconds after binding.
 LEGACY_SETTLE_SECONDS = 7
 REFRESH_TIMEOUT_SECONDS = 35
-INPUT_CHECK_TIMEOUT_SECONDS = 8
+INPUT_SILENT_SECONDS = 15
+# xone drops slots that never start a handshake after 30 seconds; anything
+# clientless for longer is held by the adapter until the driver is rebound.
+STUCK_SLOT_SECONDS = 45
+ADAPTER_RESET_TIMEOUT_SECONDS = 15
+# Device events trigger their own samples; the timer only fills quiet gaps.
+DIAGNOSTIC_SAMPLE_SECONDS = 900
+SHORT_CONNECTION_SECONDS = 30
 
 MAINTENANCE_ENV = {
     "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
@@ -141,6 +148,19 @@ def _wireless_gamepads() -> tuple:
             if os.path.basename(driver) == "xone-gip-gamepad":
                 clients.append(client)
     return bool(pairing_paths), clients
+
+
+def _empty_wireless_slots() -> list:
+    """Find xone wireless slots (gipN adapters) that hold no GIP client."""
+    empty = []
+    for pairing_path in sorted(glob.glob(DONGLE_PAIRING_GLOB)):
+        interface = os.path.realpath(os.path.dirname(pairing_path))
+        for adapter in sorted(glob.glob(os.path.join(interface, "gip*"))):
+            if re.fullmatch(r"gip\d+", os.path.basename(adapter)) and not glob.glob(
+                os.path.join(adapter, "gip*.*")
+            ):
+                empty.append(adapter)
+    return empty
 
 
 def _wireless_clients_idle(status: str) -> bool:
@@ -333,13 +353,22 @@ class Plugin:
             self._uevents = None
         self._diagnostic_fault = None
         self._last_diagnostic_fault = None
+        self._controller_inputs = {}
+        self._controller_input_fds = {}
+        self._controller_input_task = asyncio.create_task(
+            self._monitor_controller_inputs()
+        )
         self._diagnostic_task = asyncio.create_task(self._observe_changes())
 
         # Check for SteamOS updates on startup
         await self._check_kernel_mismatch()
 
     async def _unload(self):
-        """Called when the plugin unloads"""
+        """Called when the plugin unloads; Decky kills plugins still running after 5 s.
+
+        Decky's socket listener can spin without yielding once the loader
+        disconnects, so cleanup must finish without suspending.
+        """
         self._closing = True
         sock = getattr(self, "_uevents", None)
         if sock is not None:
@@ -349,21 +378,147 @@ class Plugin:
         mutation = getattr(self, "_mutation", None)
         if mutation is not None and not mutation.done():
             await asyncio.shield(mutation)
-        task = getattr(self, "_diagnostic_task", None)
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            await self._observe("plugin", "unload")
+        for name in ("_controller_input_task", "_diagnostic_task"):
+            task = getattr(self, name, None)
+            if task is not None:
+                task.cancel()
+        # Python joins executor threads at exit, so a probe left running would
+        # keep the process alive until Decky's SIGKILL.
+        diagnostics.stop_commands()
+        for fd in getattr(self, "_controller_input_fds", {}).values():
+            os.close(fd)
+        self._controller_input_fds = {}
         decky.logger.info("Xone Driver Manager unloaded")
+
+    def _track_stuck_slots(self) -> list:
+        """Return wireless slots that have stayed clientless past xone's own reaper."""
+        now = time.monotonic()
+        seen = getattr(self, "_empty_slots", {})
+        current = {}
+        for adapter in _empty_wireless_slots():
+            try:
+                key = (adapter, os.stat(adapter).st_ino)
+            except FileNotFoundError:
+                continue
+            current[key] = seen.get(key, now)
+        self._empty_slots = current
+        return sorted(
+            os.path.basename(adapter)
+            for (adapter, _), since in current.items()
+            if now - since >= STUCK_SLOT_SECONDS
+        )
+
+    async def _monitor_controller_inputs(self):
+        """Passively observe real input without depending on panel interactions."""
+        while True:
+            try:
+                self._track_stuck_slots()
+                _, clients = _wireless_gamepads()
+                observed = set()
+                for client in clients:
+                    client_id = os.path.basename(client)
+                    events = sorted(
+                        glob.glob(os.path.join(client, "input", "input*", "event*"))
+                    )
+                    if not events:
+                        continue
+                    event = events[0]
+                    event_name = os.path.basename(event)
+                    if (
+                        not event_name.startswith("event")
+                        or not event_name[5:].isdigit()
+                    ):
+                        continue
+                    observed.add(client_id)
+                    device_number = _read_optional(os.path.join(event, "dev"))
+                    current = self._controller_input_fds.get(client_id)
+                    state = self._controller_inputs.get(client_id)
+                    if (
+                        current is None
+                        or state is None
+                        or state["device_number"] != device_number
+                    ):
+                        if current is not None:
+                            self._forget_controller(client_id)
+                        fd = os.open(
+                            os.path.join("/dev/input", event_name),
+                            os.O_RDONLY | os.O_NONBLOCK,
+                        )
+                        self._controller_input_fds[client_id] = fd
+                        self._controller_inputs[client_id] = {
+                            "device_number": device_number,
+                            "connected_at": time.monotonic(),
+                            "input_seen": False,
+                            "last_input_at": None,
+                        }
+
+                for client_id in set(self._controller_input_fds) - observed:
+                    self._forget_controller(client_id)
+
+                fds = list(self._controller_input_fds.values())
+                if not fds:
+                    await asyncio.sleep(0.5)
+                    continue
+                readable, _, _ = await asyncio.to_thread(
+                    select.select, fds, [], [], 0.5
+                )
+                fd_to_client = {
+                    fd: client_id
+                    for client_id, fd in self._controller_input_fds.items()
+                }
+                for fd in readable:
+                    client_id = fd_to_client.get(fd)
+                    if client_id is None:
+                        continue
+                    try:
+                        while True:
+                            data = os.read(fd, 24 * 64)
+                            if not data:
+                                break
+                            for offset in range(0, len(data) - 23, 24):
+                                _, _, event_type, code, value = struct.unpack_from(
+                                    "@llHHi", data, offset
+                                )
+                                if event_type in (1, 2, 3) and (
+                                    event_type != 2 or value != 0
+                                ):
+                                    state = self._controller_inputs[client_id]
+                                    state["input_seen"] = True
+                                    state["last_input_at"] = time.monotonic()
+                    except BlockingIOError:
+                        pass
+                    except OSError as e:
+                        if e.errno != errno.ENODEV:
+                            raise
+                        self._forget_controller(client_id)
+            except asyncio.CancelledError:
+                raise
+            except OSError as e:
+                decky.logger.warning(
+                    f"Controller input monitoring unavailable (errno {e.errno})"
+                )
+                await asyncio.sleep(2)
+
+    def _forget_controller(self, client_id):
+        os.close(self._controller_input_fds.pop(client_id))
+        state = self._controller_inputs.pop(client_id, None)
+        if state is None:
+            return
+        # Kernel logs only record connections; short drops need this line.
+        connected_for = time.monotonic() - state["connected_at"]
+        if connected_for < SHORT_CONNECTION_SECONDS:
+            decky.logger.info(
+                f"Controller {client_id} disconnected after {connected_for:.1f} s"
+                f" (input {'seen' if state['input_seen'] else 'not seen'})"
+            )
 
     async def _observe_changes(self):
         await self._observe("plugin", "load")
         while True:
             try:
-                await asyncio.wait_for(self._diagnostic_wakeup.wait(), timeout=60)
+                await asyncio.wait_for(
+                    self._diagnostic_wakeup.wait(), timeout=DIAGNOSTIC_SAMPLE_SECONDS
+                )
             except asyncio.TimeoutError:
                 pass
             if self._lifecycle_hints:
@@ -863,7 +1018,6 @@ class Plugin:
         try:
             pairing_paths = glob.glob(DONGLE_PAIRING_GLOB)
             if not pairing_paths:
-                decky.logger.info("No pairing path found")
                 return {
                     "available": False,
                     "pairing": False,
@@ -893,7 +1047,6 @@ class Plugin:
                 pass
             with open(pairing_path, "r") as f:
                 status = f.read().strip()
-                decky.logger.info(f"Pairing status from hardware: '{status}'")
 
             recovery_interface = getattr(self, "_recovery_interface", None)
             recovery_available = recovery_interface is not None and any(
@@ -928,88 +1081,42 @@ class Plugin:
             controllers = []
             for client in clients:
                 client_id = os.path.basename(client)
-                controllers.append(
-                    {
-                        "id": client_id,
-                        "battery": _read_optional(
-                            os.path.join(
-                                client, "power_supply", client_id, "capacity_level"
-                            )
-                        ),
-                        "firmware": _read_optional(
-                            os.path.join(client, "firmware_version")
-                        ),
-                        "input_available": bool(
-                            glob.glob(os.path.join(client, "input", "input*", "event*"))
-                        ),
-                    }
+                names = sorted(
+                    glob.glob(os.path.join(client, "input", "input*", "name"))
                 )
-            return {"available": available, "controllers": controllers}
+                controller = {
+                    "id": client_id,
+                    "name": _read_optional(names[0]) if names else "Xbox Controller",
+                    "battery": _read_optional(
+                        os.path.join(
+                            client, "power_supply", client_id, "capacity_level"
+                        )
+                    ),
+                    "firmware": _read_optional(
+                        os.path.join(client, "firmware_version")
+                    ),
+                    "input_available": bool(
+                        glob.glob(os.path.join(client, "input", "input*", "event*"))
+                    ),
+                }
+                state = getattr(self, "_controller_inputs", {}).get(client_id)
+                if state is not None:
+                    connected_for = time.monotonic() - state["connected_at"]
+                    controller["input_seen"] = state["input_seen"]
+                    controller["input_silent"] = (
+                        not state["input_seen"]
+                        and connected_for >= INPUT_SILENT_SECONDS
+                    )
+                controllers.append(controller)
+            return {
+                "available": available,
+                "controllers": controllers,
+                "stuck_slots": self._track_stuck_slots(),
+            }
         except OSError as e:
             decky.logger.error(f"Error reading controllers: {e}")
             return {"error": str(e)}
 
-    @observed_operation
-    async def check_controller_input(self, client_id: str) -> dict:
-        """Wait briefly for real input from a currently connected gamepad."""
-        try:
-            _, clients = _wireless_gamepads()
-            client = next(
-                (p for p in clients if os.path.basename(p) == client_id), None
-            )
-            if client is None:
-                return {"success": False, "error": "Controller is no longer connected"}
-            events = sorted(
-                glob.glob(os.path.join(client, "input", "input*", "event*"))
-            )
-            if not events:
-                return {"success": False, "error": "Controller input is not available"}
-            event_name = os.path.basename(events[0])
-            if not event_name.startswith("event") or not event_name[5:].isdigit():
-                return {"success": False, "error": "Invalid controller input device"}
-            fd = os.open(
-                os.path.join("/dev/input", event_name), os.O_RDONLY | os.O_NONBLOCK
-            )
-            try:
-                deadline = time.monotonic() + INPUT_CHECK_TIMEOUT_SECONDS
-                observed = 0
-                while time.monotonic() < deadline:
-                    readable, _, _ = await asyncio.to_thread(
-                        select.select,
-                        [fd],
-                        [],
-                        [],
-                        min(0.25, deadline - time.monotonic()),
-                    )
-                    if not readable:
-                        continue
-                    data = os.read(fd, 24 * 16)
-                    for offset in range(0, len(data) - 23, 24):
-                        _, _, event_type, code, value = struct.unpack_from(
-                            "@llHHi", data, offset
-                        )
-                        if event_type in (1, 2, 3) and (event_type != 2 or value != 0):
-                            observed += 1
-                    if observed:
-                        return {
-                            "success": True,
-                            "message": f"Controller input received ({observed} event(s)).",
-                        }
-                return {
-                    "success": False,
-                    "code": "INPUT_NOT_OBSERVED",
-                    "error": (
-                        "No button or axis input was received. Move a stick or press "
-                        "a button, then check again."
-                    ),
-                }
-            finally:
-                os.close(fd)
-        except OSError as e:
-            decky.logger.error(f"Error checking controller input {client_id}: {e}")
-            return {"success": False, "error": str(e)}
-
-    @observed_operation
     async def identify_controller(self, client_id: str) -> dict:
         """Play a short rumble on a currently connected wireless gamepad."""
         import fcntl
@@ -1020,7 +1127,11 @@ class Plugin:
                 (p for p in clients if os.path.basename(p) == client_id), None
             )
             if client is None:
-                return {"success": False, "error": "Controller is no longer connected"}
+                return {
+                    "success": False,
+                    "code": "CONTROLLER_GONE",
+                    "error": "Controller is no longer connected",
+                }
             events = sorted(
                 glob.glob(os.path.join(client, "input", "input*", "event*"))
             )
@@ -1068,7 +1179,61 @@ class Plugin:
                 os.close(fd)
             return {"success": True}
         except OSError as e:
+            if e.errno in (errno.ENODEV, errno.ENOENT):
+                return {
+                    "success": False,
+                    "code": "CONTROLLER_GONE",
+                    "error": "Controller is no longer connected",
+                }
             decky.logger.error(f"Error identifying controller {client_id}: {e}")
+            return {"success": False, "error": str(e)}
+
+    @observed_operation
+    async def reset_adapter(self) -> dict:
+        """Rebind xone to clear a wireless slot the adapter never released."""
+        try:
+            stuck = self._track_stuck_slots()
+            interfaces = {
+                os.path.realpath(os.path.dirname(adapter))
+                for adapter, _ in getattr(self, "_empty_slots", {})
+                if os.path.basename(adapter) in stuck
+            }
+            if len(interfaces) != 1:
+                return {
+                    "success": False,
+                    "error": "No stuck controller slot found. Nothing was reset.",
+                }
+            interface = interfaces.pop()
+            name = os.path.basename(interface)
+            if not re.fullmatch(r"\d+-\d+(?:\.\d+)*:\d+\.\d+", name):
+                raise ValueError("Invalid adapter interface")
+            xone_driver = os.path.realpath(os.path.dirname(XONE_DRIVER_BIND))
+            if os.path.realpath(os.path.join(interface, "driver")) != xone_driver:
+                raise ValueError("The adapter is not bound to xone")
+
+            def rebind():
+                # xone powers every controller off before releasing the adapter.
+                with open(XONE_DRIVER_UNBIND, "w") as f:
+                    f.write(name)
+                with open(XONE_DRIVER_BIND, "w") as f:
+                    f.write(name)
+
+            self._operation["stage"] = "rebinding"
+            await asyncio.to_thread(rebind)
+            self._operation["stage"] = "verifying"
+            pairing = os.path.join(interface, "pairing")
+            deadline = time.monotonic() + ADAPTER_RESET_TIMEOUT_SECONDS
+            while not os.path.exists(pairing):
+                if time.monotonic() >= deadline:
+                    return {
+                        "success": False,
+                        "error": "The adapter did not come back. Reconnect the Xbox adapter.",
+                    }
+                await asyncio.sleep(0.5)
+            self._empty_slots = {}
+            return {"success": True}
+        except (OSError, ValueError) as e:
+            decky.logger.error(f"Error resetting adapter: {e}")
             return {"success": False, "error": str(e)}
 
     async def _check_kernel_mismatch(self):

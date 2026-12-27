@@ -13,7 +13,8 @@ xpad-noone drivers on Steam Deck.
   reporting valid generated version substitutions as an unknown driver.
 - Repairs known `0666` firmware/source permissions created by older installers.
 - Shows wireless controllers, battery and firmware information.
-- Adds explicit real-input and short-rumble checks.
+- Passively warns when a connected controller never produces input.
+- Supports short rumble from the compact controller row and bulk message dismissal.
 - Keeps driver changes behind confirmation and records a rollback point.
 
 The plugin does not bundle a kernel module or firmware. Installation downloads

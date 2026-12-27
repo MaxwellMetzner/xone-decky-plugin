@@ -125,6 +125,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status["operation"]["id"], before["operation"]["id"])
             os.close(runtime.mutation_lock(Path(temp)))
 
+    async def test_unload_finishes_without_yielding_to_the_loop(self):
+        plugin = main.Plugin()
+        plugin._controller_input_task = asyncio.create_task(asyncio.sleep(60))
+        plugin._diagnostic_task = asyncio.create_task(asyncio.sleep(60))
+        with patch.object(main.diagnostics, "stop_commands") as stop:
+            # Decky's socket listener can starve the loop during shutdown.
+            with self.assertRaises(StopIteration):
+                plugin._unload().send(None)
+        stop.assert_called_once()
+        await asyncio.sleep(0)
+        self.assertTrue(plugin._controller_input_task.cancelled())
+        self.assertTrue(plugin._diagnostic_task.cancelled())
+
     async def test_unload_during_preflight_never_starts_mutation(self):
         plugin = main.Plugin()
         before, release = asyncio.Event(), asyncio.Event()

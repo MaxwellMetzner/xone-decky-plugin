@@ -569,6 +569,30 @@ class SnapshotTests(unittest.TestCase):
             d.command([sys.executable, "-c", "print('x'*10000)"], limit=100)
         self.assertEqual(failure.exception.errno, errno.EOVERFLOW)
 
+    def test_stop_commands_releases_a_running_probe(self):
+        import threading
+        import time
+
+        result = {}
+        worker = threading.Thread(
+            target=lambda: result.update(
+                rc=d.command(
+                    [sys.executable, "-c", "import time; time.sleep(30)"], timeout=30
+                )[0]
+            )
+        )
+        worker.start()
+        deadline = time.monotonic() + 5
+        while not d._RUNNING and time.monotonic() < deadline:
+            time.sleep(0.01)
+        started = time.monotonic()
+        d.stop_commands()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(result["rc"], -9)
+        self.assertFalse(d._RUNNING)
+
     def test_backend_snapshot_and_export_include_persisted_history(self):
         plugin = main.Plugin()
         plugin._diagnostic_recorder = d.Recorder(self.root / "history")

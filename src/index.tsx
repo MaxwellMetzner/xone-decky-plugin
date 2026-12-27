@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef, useSyncExternalStore } from 'react'
 import {
   ButtonItem,
+  DialogButton,
+  Focusable,
   PanelSection,
   PanelSectionRow,
-  ToggleField,
   staticClasses,
   ConfirmModal,
   showModal,
@@ -18,8 +19,9 @@ import {
 } from '@decky/api'
 import {
   FaGamepad, FaBatteryEmpty, FaBatteryQuarter, FaBatteryHalf, FaBatteryThreeQuarters, FaBatteryFull,
-  FaChevronDown, FaChevronUp, FaStethoscope, FaEnvelope, FaTools
+  FaChevronDown, FaChevronUp, FaStethoscope, FaEnvelope, FaTools, FaExclamationTriangle
 } from 'react-icons/fa'
+import { MdVibration } from 'react-icons/md'
 import { createNoticeStore, type Notice } from './notices'
 import { createRefreshGuard } from './refresh-guard'
 import { updatePairingRecovery } from './pairing-recovery'
@@ -57,6 +59,13 @@ function Message ({ notice }: { notice: Notice }): React.ReactElement {
 function Messages ({ notices, storageError }: { notices: Notice[], storageError: string | null }): React.ReactElement {
   return (
     <>
+      {notices.length > 1 && (
+        <PanelSectionRow>
+          <ButtonItem layout='below' onClick={() => noticeStore.dismissAll()}>
+            Dismiss all
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
       {storageError !== null && (
         <PanelSectionRow>
           <div role='alert' style={{ padding: '10px', border: '1px solid #e6b450', borderRadius: '6px', marginBottom: '8px' }}>
@@ -103,9 +112,12 @@ const getPairingStatus = callable<
 
 interface Controller {
   id: string
+  name: string
   battery: string
   firmware: string
   input_available: boolean
+  input_seen?: boolean
+  input_silent?: boolean
 }
 
 function Battery ({ level }: { level: string }): React.ReactElement {
@@ -118,22 +130,37 @@ function Battery ({ level }: { level: string }): React.ReactElement {
   )
 }
 
+function CompactToggle ({ label, enabled, disabled, onClick }: {
+  label: string
+  enabled: boolean
+  disabled?: boolean
+  onClick: () => void
+}): React.ReactElement {
+  return (
+    <DialogButton className='xone-compact-button xone-toggle' aria-pressed={enabled} disabled={disabled} onClick={onClick}>
+      <span>{label}</span>
+      <span className='xone-choice' data-on={enabled}>{enabled ? 'On' : 'Off'}</span>
+    </DialogButton>
+  )
+}
+
 const getControllers = callable<[], {
   available: boolean
   controllers: Controller[]
+  stuck_slots?: string[]
   error?: never
 } | { error: string }>('get_controllers')
 
 const identifyController = callable<[id: string], {
   success: boolean
+  code?: string
   error?: string
 }>('identify_controller')
 
-const checkControllerInput = callable<[id: string], {
+const resetAdapter = callable<[], {
   success: boolean
-  message?: string
   error?: string
-}>('check_controller_input')
+}>('reset_adapter')
 
 const verifyDrivers = callable<[], { success: boolean, message?: string, error?: string }>('verify_drivers')
 
@@ -295,7 +322,8 @@ function DriverControls (): React.ReactElement {
   const [controllersAvailable, setControllersAvailable] = useState<boolean | null>(null)
   const [controllersError, setControllersError] = useState<string | null>(null)
   const [identifying, setIdentifying] = useState<string | null>(null)
-  const [checkingInput, setCheckingInput] = useState<string | null>(null)
+  const [stuckSlots, setStuckSlots] = useState<string[]>([])
+  const [resettingAdapter, setResettingAdapter] = useState(false)
   const [rollingBack, setRollingBack] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<{
     available: boolean
@@ -305,7 +333,7 @@ function DriverControls (): React.ReactElement {
     fileExists?: boolean
   }>({ available: false })
   const [isUpdating, setIsUpdating] = useState<boolean>(false)
-  const backendBusy = backendOperation?.active !== false || pairingLoading || identifying !== null || checkingInput !== null || verifying || isInstalling || isUninstalling || rollingBack || isRefreshingAdapter || isUpdating
+  const backendBusy = backendOperation?.active !== false || pairingLoading || resettingAdapter || verifying || isInstalling || isUninstalling || rollingBack || isRefreshingAdapter || isUpdating
   const targetUnavailable = health.busy || adapter == null || snapshot?.layers.binding.code !== 'DRIVER_BOUND'
   const multiple = snapshot?.layers.usb.code === 'ADAPTER_AMBIGUOUS'
   const controllerImpact = controllersAvailable === true && controllersError === null
@@ -336,7 +364,7 @@ function DriverControls (): React.ReactElement {
   }
 
   // Refresh driver metadata after a completed operation, including one started before opening the panel.
-  const driverChange = operation?.action === 'install_drivers' || operation?.action === 'uninstall_drivers' ? operation.finished : null
+  const driverChange = operation?.action === 'install_drivers' || operation?.action === 'uninstall_drivers' || operation?.action === 'rollback_drivers' ? operation.finished : null
   useEffect(() => { setVerification(null); setChanges(false) }, [driverChange, manage])
   useEffect(() => {
     if (!manage) return
@@ -444,6 +472,7 @@ function DriverControls (): React.ReactElement {
           setControllersError(result.error)
         } else {
           setControllers(result.controllers)
+          setStuckSlots(result.stuck_slots ?? [])
           setControllersAvailable(result.available)
           setControllersError(null)
         }
@@ -464,10 +493,8 @@ function DriverControls (): React.ReactElement {
     setIdentifying(id)
     try {
       const result = await identifyController(id)
-      if (!result.success) {
+      if (!result.success && result.code !== 'CONTROLLER_GONE') {
         notify('Controller identification failed', result.error ?? 'Unknown error')
-      } else {
-        notify('Controller identified', 'A short rumble was sent to the selected controller.', 2500)
       }
     } catch (e) {
       notify('Controller identification failed', String(e))
@@ -476,20 +503,19 @@ function DriverControls (): React.ReactElement {
     }
   }
 
-  const handleInputCheck = async (id: string): Promise<void> => {
-    setCheckingInput(id)
-    toaster.toast({ title: 'Controller input check', body: 'Press a button or move a stick now.', duration: 8000 })
+  const handleResetAdapter = async (): Promise<void> => {
+    setResettingAdapter(true)
     try {
-      const result = await checkControllerInput(id)
+      const result = await resetAdapter()
       if (result.success) {
-        notify('Controller input detected', result.message ?? 'Input was received.')
+        setStuckSlots([])
       } else {
-        notify('Controller input not detected', result.error ?? 'No input received.')
+        notify('Adapter reset failed', result.error ?? 'Unknown error')
       }
     } catch (e) {
-      notify('Controller input check failed', String(e))
+      notify('Adapter reset failed', String(e))
     } finally {
-      setCheckingInput(null)
+      setResettingAdapter(false)
     }
   }
 
@@ -676,6 +702,7 @@ function DriverControls (): React.ReactElement {
   const canRecover = boundKey != null && pairingRecoveryAvailable && listReady && controllers.length === 0 && !isPairing &&
     snapshot?.layers.controllers.code === 'NO_CONTROLLER_CONNECTED' && snapshot.layers.input.code === 'NO_GAMEPAD' &&
     snapshot.layers.firmware.code === 'FIRMWARE_PRESENT'
+  const slotStuck = listReady && stuckSlots.length > 0
   const status = compactHealth(snapshot, health.busy && snapshot == null, Date.now())
   if (controlsOffline && (status.tone === 'connected' || status.action === 'connect')) {
     status.tone = 'warning'
@@ -688,6 +715,10 @@ function DriverControls (): React.ReactElement {
       status.title = pairingError != null ? 'Pairing unavailable' : 'Controller status unavailable'
       status.hint = canRecover ? 'See Diagnostics for driver recovery.' : 'Check the connection again.'
       status.action = 'check'
+    } else if (slotStuck) {
+      status.tone = 'warning'
+      status.title = 'Controller can\'t reconnect'
+      status.hint = 'The adapter is holding a stale controller slot.'
     } else if (listReady && !showControllers) {
       status.hint = 'No controllers on this adapter'
     }
@@ -741,61 +772,89 @@ function DriverControls (): React.ReactElement {
             </ButtonItem>
           </PanelSectionRow>
         )}
-        {listReady && controllers.map((controller, index) => (
-          <PanelSectionRow key={controller.id}>
-            <div className='xone-controller'>
-              <FaGamepad size={19} aria-hidden />
-              <span>Controller {index + 1}</span>
-              <Battery level={controller.battery} />
-            </div>
+        {slotStuck && status.tone === 'warning' && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout='below' disabled={backendBusy || targetUnavailable}
+              onClick={() => confirmAction('Reset adapter', 'Restart the Xbox adapter driver to release the stuck slot. Every wireless controller turns off; turn them back on afterward.', handleResetAdapter)}
+            >
+              {resettingAdapter ? 'Resetting…' : 'Reset adapter'}
+            </ButtonItem>
           </PanelSectionRow>
-        ))}
+        )}
+        {listReady && controllers.length > 0 && (
+          <PanelSectionRow>
+            <Focusable className='xone-controller-list' flow-children='column'>
+              {controllers.map(controller => {
+                const connection = /^gip(\d+)\.(\d+)$/.exec(controller.id)
+                const name = connection == null
+                  ? `Controller (${controller.id})`
+                  : `Controller ${Number(connection[1]) + 1}${connection[2] === '0' ? '' : `.${connection[2]}`}`
+                const model = controller.name === 'Unknown' ? name : `${name} · ${controller.name}`
+                const lowBattery = ['low', 'critical'].includes(controller.battery.toLowerCase())
+                const canRumble = controller.input_available && !lowBattery
+                const rumbleBlocked = backendBusy || targetUnavailable || identifying !== null
+                const rumble = (): void => { if (!rumbleBlocked) void handleIdentify(controller.id) }
+                const icon = identifying === controller.id
+                  ? <MdVibration size={16} aria-hidden />
+                  : controller.input_silent === true
+                    ? <FaExclamationTriangle className='xone-controller-warning' size={16} title='No input detected' role='img' aria-label='No input detected' />
+                    : <FaGamepad size={16} aria-hidden />
+                const tooltip = canRumble ? `${model} · Rumble` : lowBattery ? `${model} · Rumble is off at low battery` : model
+                const content = (
+                  <>
+                    {icon}
+                    <span className='xone-controller-name' title={tooltip}>{name}</span>
+                    <Battery level={controller.battery} />
+                  </>
+                )
+                // Rows stay enabled while busy: disabling a focused DialogButton drops gamepad focus.
+                return canRumble
+                  ? (
+                    <DialogButton
+                      className='xone-compact-button xone-controller'
+                      key={controller.id}
+                      aria-label={`Rumble ${name}`}
+                      onClick={rumble}
+                      onOptionsButton={(event) => {
+                        if (event.detail.is_repeat === true) return
+                        event.stopPropagation()
+                        rumble()
+                      }}
+                    >
+                      {content}
+                    </DialogButton>
+                    )
+                  : (
+                    <div className='xone-controller' key={controller.id}>
+                      {content}
+                    </div>
+                    )
+              })}
+            </Focusable>
+          </PanelSectionRow>
+        )}
         {boundKey != null && pairingAvailable && (status.tone === 'connected' || isPairing) && (
           <PanelSectionRow>
-            <ToggleField
+            <CompactToggle
               label='Pairing mode'
-              description={isPairing ? 'Hold the pairing button on your controller.' : undefined}
-              checked={isPairing}
+              enabled={isPairing}
               disabled={backendBusy || targetUnavailable}
-              onChange={(checked) => { void handlePairingToggle(checked) }}
+              onClick={() => { void handlePairingToggle(!isPairing) }}
             />
+            {isPairing && <div className='xone-sub'>Hold the pairing button on your controller.</div>}
           </PanelSectionRow>
         )}
         <PanelSectionRow>
-          <ToggleField
+          <CompactToggle
             label='Advanced'
-            checked={advanced}
-            onChange={checked => { setAdvanced(checked); setSection(null) }}
+            enabled={advanced}
+            onClick={() => { setAdvanced(!advanced); setSection(null) }}
           />
         </PanelSectionRow>
         {storageError != null && <PanelSectionRow><div role='alert' className='xone-sub'>Messages may not be saved.</div></PanelSectionRow>}
         {advanced && (
           <>
-            {showControllers && menu('Controllers')}
-            {showControllers && section === 'Controllers' && controllers.map((controller, index) => (
-              <PanelSectionRow key={controller.id}>
-                <div className='xone-controller'>
-                  <div>
-                    <strong>Controller {index + 1}</strong>
-                    <div className='xone-sub'>Firmware {controller.firmware} · {controller.input_available ? 'Input node ready' : 'Input node missing'}</div>
-                  </div>
-                </div>
-                <ButtonItem
-                  layout='below'
-                  disabled={backendBusy || targetUnavailable || !controller.input_available}
-                  onClick={() => { void handleInputCheck(controller.id) }}
-                >
-                  {checkingInput === controller.id ? 'Checking input…' : 'Check controller input'}
-                </ButtonItem>
-                <ButtonItem
-                  layout='below'
-                  disabled={backendBusy || targetUnavailable || !controller.input_available}
-                  onClick={() => { void handleIdentify(controller.id) }}
-                >
-                  {identifying === controller.id ? 'Identifying…' : 'Short rumble'}
-                </ButtonItem>
-              </PanelSectionRow>
-            ))}
             {menu('Diagnostics')}
             {diagnostic && (
               <>
@@ -872,7 +931,7 @@ function DriverControls (): React.ReactElement {
                           )}
                           disabled={checkingInstall || backendBusy || multiple || health.busy}
                         >
-                          {rollingBack ? 'Rolling back…' : 'Roll back to previous xone'}
+                          {rollingBack ? 'Rolling back…' : 'Roll back drivers'}
                         </ButtonItem>
                       </PanelSectionRow>
                     )}
@@ -939,13 +998,10 @@ function Content (): React.ReactElement {
         {`
           .xone-panel, .xone-panel * {
             box-sizing: border-box;
-            min-width: 0;
-            max-width: 100%;
             overflow-wrap: anywhere;
-            white-space: normal;
           }
           .xone-panel { width: 100%; }
-          .xone-panel .xone-status, .xone-panel .xone-controller, .xone-panel .xone-battery, .xone-panel .xone-menu {
+          .xone-panel .xone-status, .xone-panel .xone-battery, .xone-panel .xone-menu {
             display: flex;
             align-items: center;
             gap: 9px;
@@ -967,10 +1023,36 @@ function Content (): React.ReactElement {
           .xone-panel .xone-status[data-tone=connected] > svg { color: #80daa4; }
           .xone-panel .xone-status[data-tone=warning] > svg { color: #ffca76; }
           .xone-panel .xone-sub, .xone-panel .xone-message { font-size: 13px; color: #d2dfec; margin-top: 3px; }
-          .xone-panel .xone-controller { padding: 8px 2px; font-size: 15px; }
-          .xone-panel .xone-battery { margin-left: auto; gap: 5px; color: #d2dfec; font-size: 13px; }
+          .xone-panel .xone-compact-button {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            min-height: 32px;
+            margin: 0;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 14px;
+            line-height: 1.2;
+            text-align: left;
+          }
+          .xone-panel .xone-compact-button.xone-toggle { width: 100%; justify-content: space-between; margin-block-start: 8px; }
+          .xone-panel .xone-controller-list { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; gap: 4px; }
+          .xone-panel .xone-controller { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 6px; font-size: 14px; }
+          .xone-panel div.xone-controller { padding: 4px 8px; }
+          .xone-panel .xone-controller-list > button.xone-compact-button.xone-controller { display: grid; width: 100%; min-width: 0; max-width: none; min-height: 30px; }
+          .xone-panel .xone-controller > .xone-controller-warning { color: #ffca76; }
+          .xone-panel .xone-controller-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .xone-panel .xone-battery { flex: none; margin-left: auto; gap: 4px; color: #d2dfec; font-size: 12px; white-space: nowrap; }
+          .xone-panel .xone-choice {
+            flex: none;
+            font-size: 12px;
+            color: #d2dfec;
+          }
+          .xone-panel .xone-choice[data-on="true"] {
+            color: #80daa4;
+          }
           .xone-panel .xone-message { padding: 6px 0; }
-
         `}
       </style>
       <DriverControls />

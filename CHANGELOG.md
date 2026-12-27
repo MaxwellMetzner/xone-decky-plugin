@@ -8,7 +8,8 @@
 - Pin the upstream xone v0.6.1 release and provide install, update, reinstall, verification and rollback.
 - Repair safely recoverable firmware and source permissions that were created by older installers.
 - Force-repair missing DKMS/tool/header executables after SteamOS updates and package the Desktop recovery assets with releases.
-- Add a real controller input check alongside rumble identification and report both failures and observed events.
+- Passively detect controllers that never produce input and add rumble identification to the compact controller rows.
+- Fix Decky switch thumb sizing and add dismiss-all for plugin messages.
 
 ### 0.4.0-rc.2
 

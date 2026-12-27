@@ -20,6 +20,7 @@ interface NoticeStore {
   subscribe: (listener: () => void) => () => void
   add: (title: string, body: string, details?: string) => void
   dismiss: (id: number) => void
+  dismissAll: () => void
 }
 
 const storageKey = 'xone-decky.messages.v1'
@@ -78,6 +79,11 @@ export function createNoticeStore (getStorage: () => NoticeStorage): NoticeStore
     dismiss (id: number): void {
       if (!notices.some(notice => notice.id === id)) return
       notices = notices.filter(notice => notice.id !== id)
+      save()
+    },
+    dismissAll (): void {
+      if (notices.length === 0) return
+      notices = []
       save()
     }
   }

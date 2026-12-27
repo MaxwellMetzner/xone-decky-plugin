@@ -27,6 +27,16 @@ test('dismissal removes only the chosen message from storage and permits the sam
   assert.equal(store.getSnapshot()[0].details, notice.details)
 })
 
+test('dismiss all clears active messages and storage', () => {
+  const storage = memoryStorage()
+  const store = createNoticeStore(() => storage)
+  store.add('One', 'First')
+  store.add('Two', 'Second')
+  store.dismissAll()
+  assert.deepEqual(store.getSnapshot(), [])
+  assert.deepEqual(createNoticeStore(() => storage).getSnapshot(), [])
+})
+
 test('legacy acknowledged messages are removed and all active messages are migrated', () => {
   const storage = memoryStorage()
   const active = Array.from({ length: 25 }, (_, id) => ({ id, title: `Active ${id}`, body: 'Keep', dismissed: false }))

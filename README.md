@@ -26,7 +26,23 @@ guide in [RELEASING.md](./RELEASING.md).
 3. In Gaming Mode open Decky settings, enable Developer Mode under General and use the Developer option to install a plugin from a ZIP file. Choose the verified file. Reopen **Xone Driver Manager**.
 4. With existing drivers, select **Advanced > Drivers > Verify drivers**. Test buttons in Steam and check the controller row and battery. Stop here if your driver works. A different ZIP never switches an existing driver automatically.
 
-The panel counts only controllers connected through the Xbox Wireless adapter. Bluetooth controllers are excluded. Open **Advanced** to identify a numbered controller, send a short rumble, or check that real button and stick input reaches the kernel.
+The panel counts only controllers connected through the Xbox Wireless adapter.
+Bluetooth controllers are excluded. Controller rows passively watch for real
+button and stick input and show a warning icon on a silent controller.
+Controllers are numbered by their current connection so identical models are
+easy to tell apart. The number can change after reconnecting.
+Select a controller row, or press Y while it is highlighted, to rumble it.
+Controllers turn rumble off themselves at low battery, so the row is not
+selectable then. To turn a controller off, hold its Xbox button.
+The panel has no disconnect button: with xone 0.6.1, a power-off sent by the
+host can leave the adapter holding the controller's slot, so it shows a solid
+light but sends no input when turned back on. If a slot stays stuck, the panel
+reports it and offers **Reset adapter**, which restarts the adapter driver and
+turns every wireless controller off.
+
+The Microsoft Xbox Wireless Adapter managed by xone is for Xbox One-family and
+Xbox Series X|S wireless controllers. Xbox 360 wireless controllers use the
+separate Xbox 360 receiver/protocol and are not supported by this dongle path.
 
 ## Repair after a SteamOS update
 

@@ -121,6 +121,18 @@ def failed_snapshot(commit, duration_ms, number):
     )
 
 
+_RUNNING = set()
+
+
+def stop_commands():
+    """Kill in-flight probes so their worker threads cannot delay process exit."""
+    for proc in list(_RUNNING):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def command(args, timeout=1.5, limit=16384):
     """Bound wall time and pipe bytes, including commands that spawn children."""
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
@@ -132,6 +144,7 @@ def command(args, timeout=1.5, limit=16384):
         env=env,
         start_new_session=True,
     )
+    _RUNNING.add(proc)
     end = time.monotonic() + timeout
     data = bytearray()
     try:
@@ -153,6 +166,7 @@ def command(args, timeout=1.5, limit=16384):
             raise TimeoutError(errno.ETIMEDOUT, "probe timed out") from None
         return rc, data.decode("utf-8", "replace")
     finally:
+        _RUNNING.discard(proc)
         proc.stdout.close()
         if proc.returncode is None:
             try:

@@ -54,17 +54,20 @@ class ControllerTests(unittest.TestCase):
                 "controllers": [
                     {
                         "id": "gip0.0",
+                        "name": "Xbox Controller",
                         "battery": "Normal",
                         "firmware": "5.13.3146.0",
                         "input_available": False,
                     },
                     {
                         "id": "gip2.0",
+                        "name": "Xbox Controller",
                         "battery": "Unknown",
                         "firmware": "Unknown",
                         "input_available": False,
                     },
                 ],
+                "stuck_slots": [],
             },
         )
 
@@ -76,7 +79,7 @@ class ControllerTests(unittest.TestCase):
         (self.interface / "pairing").unlink()
         self.assertEqual(
             asyncio.run(main.Plugin().get_controllers()),
-            {"available": False, "controllers": []},
+            {"available": False, "controllers": [], "stuck_slots": []},
         )
 
     def test_read_error_is_not_reported_as_zero_controllers(self):
@@ -86,6 +89,66 @@ class ControllerTests(unittest.TestCase):
         ):
             result = asyncio.run(main.Plugin().get_controllers())
         self.assertEqual(result, {"error": "denied"})
+
+    def test_monitor_reports_silent_connected_controller(self):
+        self.client("gip0.0")
+        plugin = main.Plugin()
+        plugin._controller_inputs = {
+            "gip0.0": {
+                "connected_at": 0,
+                "device_number": "13:64",
+                "input_seen": False,
+                "last_input_at": None,
+            }
+        }
+        with patch.object(main.time, "monotonic", return_value=20):
+            result = asyncio.run(plugin.get_controllers())
+        self.assertTrue(result["controllers"][0]["input_silent"])
+
+    def test_slot_without_client_is_stuck_only_after_xone_would_reap_it(self):
+        self.client("gip0.0")
+        (self.interface / "gip1").mkdir()
+        plugin = main.Plugin()
+        with patch.object(main.time, "monotonic", return_value=100):
+            self.assertEqual(asyncio.run(plugin.get_controllers())["stuck_slots"], [])
+        with patch.object(
+            main.time, "monotonic", return_value=100 + main.STUCK_SLOT_SECONDS
+        ):
+            self.assertEqual(
+                asyncio.run(plugin.get_controllers())["stuck_slots"], ["gip1"]
+            )
+        (self.interface / "gip1" / "gip1.0").mkdir()
+        with patch.object(main.time, "monotonic", return_value=1000):
+            self.assertEqual(asyncio.run(plugin.get_controllers())["stuck_slots"], [])
+
+    def test_reset_adapter_refuses_without_a_stuck_slot(self):
+        self.client("gip0.0")
+        unbind = self.root / "unbind"
+        with patch.object(main, "XONE_DRIVER_UNBIND", str(unbind)):
+            result = asyncio.run(main.Plugin().reset_adapter())
+        self.assertFalse(result["success"])
+        self.assertFalse(unbind.exists())
+
+    def test_reset_adapter_rebinds_the_interface_holding_the_stuck_slot(self):
+        interface = self.root / "1-1.2:1.0"
+        self.interface.rename(interface)
+        (interface / "gip2").mkdir()
+        driver = self.root / "xone-dongle"
+        driver.mkdir()
+        (interface / "driver").symlink_to(driver)
+        plugin = main.Plugin()
+        plugin._empty_slots = {
+            (str(interface / "gip2"), os.stat(interface / "gip2").st_ino): 0
+        }
+        with (
+            patch.object(main, "XONE_DRIVER_BIND", str(driver / "bind")),
+            patch.object(main, "XONE_DRIVER_UNBIND", str(driver / "unbind")),
+            patch.object(main.time, "monotonic", return_value=1000),
+        ):
+            result = asyncio.run(plugin.reset_adapter())
+        self.assertEqual(result, {"success": True})
+        self.assertEqual((driver / "unbind").read_text(), "1-1.2:1.0")
+        self.assertEqual((driver / "bind").read_text(), "1-1.2:1.0")
 
     def test_identify_targets_selected_input_and_cleans_up(self):
         self.client("gip0.0")
@@ -152,9 +215,8 @@ class ControllerTests(unittest.TestCase):
 
     def test_identify_refuses_reused_or_missing_input(self):
         client = self.client("gip0.0")
-        self.assertFalse(
-            asyncio.run(main.Plugin().identify_controller("gip1.0"))["success"]
-        )
+        gone = asyncio.run(main.Plugin().identify_controller("gip1.0"))
+        self.assertEqual(gone["code"], "CONTROLLER_GONE")
         self.assertFalse(
             asyncio.run(main.Plugin().identify_controller("gip0.0"))["success"]
         )
@@ -174,37 +236,6 @@ class ControllerTests(unittest.TestCase):
             result = asyncio.run(main.Plugin().identify_controller("gip0.0"))
         self.assertFalse(result["success"])
         ioctl.assert_not_called()
-        close.assert_any_call(42)
-
-    def test_input_check_requires_an_observed_button_or_axis_event(self):
-        client = self.client("gip0.0")
-        event = client / "input" / "input0" / "event0"
-        event.mkdir(parents=True)
-        button = main.struct.pack("@llHHi", 0, 0, 1, 304, 1)
-        sync = main.struct.pack("@llHHi", 0, 0, 0, 0, 0)
-        with (
-            patch.object(main.os, "open", return_value=42),
-            patch.object(main.os, "read", return_value=sync + button),
-            patch.object(main.os, "close") as close,
-            patch.object(main.select, "select", return_value=([42], [], [])),
-        ):
-            result = asyncio.run(main.Plugin().check_controller_input("gip0.0"))
-        self.assertTrue(result["success"])
-        self.assertIn("1 event", result["message"])
-        close.assert_any_call(42)
-
-    def test_input_check_reports_connected_but_inactive_controller(self):
-        client = self.client("gip0.0")
-        (client / "input" / "input0" / "event0").mkdir(parents=True)
-        with (
-            patch.object(main.os, "open", return_value=42),
-            patch.object(main.select, "select", return_value=([], [], [])),
-            patch.object(main, "INPUT_CHECK_TIMEOUT_SECONDS", 0.01),
-            patch.object(main.os, "close") as close,
-        ):
-            result = asyncio.run(main.Plugin().check_controller_input("gip0.0"))
-        self.assertFalse(result["success"])
-        self.assertEqual(result["code"], "INPUT_NOT_OBSERVED")
         close.assert_any_call(42)
 
 
