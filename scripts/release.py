@@ -1,4 +1,4 @@
-"""Build two plugin profiles and verify the exact public DKMS inputs. No upload."""
+"""Build the upstream plugin and verify the exact public DKMS inputs. No upload."""
 
 import argparse
 import hashlib
@@ -30,11 +30,9 @@ def build(dest):
         work = Path(tmp)
         assets = work / "assets"
         assets.mkdir()
-        for profile in ("upstream", "experimental"):
+        for profile in ("upstream",):
             output = work / profile
             cmd = [sys.executable, "scripts/package-dev.py", output]
-            if profile == "experimental":
-                cmd.append("--experimental-xone")
             subprocess.run(cmd, cwd=ROOT, check=True)
             manifest = json.loads((output / "manifest.json").read_text())
             archive = output / manifest["artifact"]
@@ -48,9 +46,7 @@ def build(dest):
                 raise ValueError("Incomplete plugin")
             helper = runpy.run_path(str(tree / "scripts/xone_maintenance.py"))
             owner, commit, expected = helper["PINS"]["xone"]
-            if commit != manifest["xone_commit"] or (owner == "MaxwellMetzner") != (
-                profile == "experimental"
-            ):
+            if commit != manifest["xone_commit"] or owner != "dlundqvist":
                 raise ValueError("Wrong packaged driver")
             for name, (account, pin, sha) in helper["PINS"].items():
                 src = work / f"{name}-{pin}.tar.gz"
@@ -60,10 +56,9 @@ def build(dest):
                         src,
                     )
                 helper["extract_source"](name, src, work / f"{profile}-{name}")
-            if profile == "experimental":
-                shutil.copyfile(
-                    work / f"xone-{commit}.tar.gz", assets / f"xone-{commit}.tar.gz"
-                )
+            shutil.copyfile(
+                work / f"xone-{commit}.tar.gz", assets / f"xone-{commit}.tar.gz"
+            )
             manifest["xone_archive_sha256"] = expected
             manifest["xone_dkms"] = helper["VERSIONS"]["xone"]
             manifest["artifact"] = f"xone-decky-{version}-{profile}.zip"

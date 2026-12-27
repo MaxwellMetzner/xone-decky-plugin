@@ -17,26 +17,15 @@ import tempfile
 import time
 import uuid
 
-
 # Keep the archive digest separate from the normalized DKMS build input digest.
 # Changing either pin requires a new upstream review and desktop build.
 # Only the isolated release builder changes this literal. Never take a
 # repository, revision or driver choice from the UI or a settings file.
-EXPERIMENTAL_XONE = False
-FORK = (
-    "MaxwellMetzner",
-    "530281fff8687cd42bf3e15ba948e2c81c33e256",
-    "c171bc2319fc7aaf557621b88f4002d91b18c95b4e717f5f07a44bacaec424f8",
-)
 PINS = {
     "xone": (
-        FORK
-        if EXPERIMENTAL_XONE
-        else (
-            "dlundqvist",
-            "80d3cfa58ecef6324110281f17b01abd40393601",
-            "a5635668b18acf0d890207fab47f7b780fd385c5bb1e41e906a82359ee9f0d81",
-        )
+        "dlundqvist",
+        "31c30eb3cb2694a20d17bdf146d5e72aac94a721",
+        "cb676ecd71f0e1e8dee124818e93bdd906ce34ee47c7b6ec6e0a25cd769aea13",
     ),
     "xpad-noone": (
         "forkymcforkface",
@@ -44,16 +33,12 @@ PINS = {
         "e6ec1ace74fa278a3a77cc1bfa80c673d048a209cdb692d90e75c902caffdcf3",
     ),
 }
-VERSIONS = {"xone": PINS["xone"][1][:12], "xpad-noone": "1.0"}
+VERSIONS = {"xone": "0.6.1", "xpad-noone": "1.0"}
 BUILD_HASHES = {
     (
         "xone",
-        "530281fff868",
-    ): "2f5883bbf78d0cd4b743b566c09188395f346ee6bfa885339a4499a84fbe9fef",
-    (
-        "xone",
-        "80d3cfa58ece",
-    ): "3be90c6762812de596df7a4f3aa54e780be25b2ce60ef41a8c745084642c57ff",
+        "0.6.1",
+    ): "e019e1cdaaa7382b5aa30c488190d1232d19efbcd99ffb2ecaabebc4a63fb17a",
     (
         "xone",
         "unknown",
@@ -65,6 +50,7 @@ BUILD_HASHES = {
 }
 LEGACY_UPSTREAM_XONE = {
     "0.5.8-92-ge3785d7": "e3785d761005f8287d560bc6725234c12825022f",
+    "80d3cfa58ece": "80d3cfa58ecef6324110281f17b01abd40393601",
 }
 CAB_HASHES = {
     "02e6": "d89a72e8dc10b7c4f16d5c887fe7f54c34c22005ac1f360704d5d9462258ef32",
@@ -170,13 +156,50 @@ def build_input(path):
     return path in ("Makefile", "Kbuild", "dkms.conf") or path.endswith((".c", ".h"))
 
 
+def version_only_diff(diff, version):
+    removed = []
+    added = []
+    paths = []
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if (
+                len(parts) == 4
+                and parts[2].startswith("a/")
+                and parts[3].startswith("b/")
+            ):
+                paths.extend((parts[2][2:], parts[3][2:]))
+            else:
+                return False
+            continue
+        elif line.startswith(("index ", "--- ", "+++ ", "@@")):
+            continue
+        if line.startswith("-"):
+            removed.append(line[1:])
+        elif line.startswith("+"):
+            added.append(line[1:])
+        elif line:
+            return False
+    return (
+        bool(removed)
+        and bool(paths)
+        and len(paths) == 2 * len(set(paths))
+        and all(build_input(path) for path in paths)
+        and len(removed) == len(added)
+        and all(
+            old != new and new == old.replace("#VERSION#", version)
+            for old, new in zip(removed, added)
+        )
+    )
+
+
 def extract_source(name, archive, target):
     _, rev, digest = PINS[name]
     require(
         archive.stat().st_size <= LIMIT and sha(archive.read_bytes()) == digest,
         f"{name} source archive digest mismatch",
     )
-    target.mkdir()
+    target.mkdir(mode=0o755)
     total = 0
     with tarfile.open(archive, "r:gz") as stream:
         for entry in stream:
@@ -199,10 +222,12 @@ def extract_source(name, archive, target):
             total += entry.size
             require(total <= LIMIT, "Oversized build inputs")
             path = target / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+            path.parent.chmod(0o755)
             data = stream.extractfile(entry).read()
             with path.open("xb") as dest:
                 dest.write(data.replace(b"#VERSION#", VERSIONS[name].encode()))
+                os.fchmod(dest.fileno(), 0o644)
     verify_source(target, name, VERSIONS[name])
 
 
@@ -236,6 +261,20 @@ def verify_source(path, name, version):
         == BUILD_HASHES.get((name, version)),
         f"Unrecognized {name}/{version} build inputs. Existing sources preserved.",
     )
+
+
+def source_mode_repairs(path):
+    repairs = []
+    for child in (path, *path.rglob("*")):
+        expected = 0o755 if child.is_dir() else 0o644
+        if child.stat().st_mode & 0o777 != expected:
+            repairs.append((child, expected))
+    return repairs
+
+
+def normalize_source_modes(path):
+    for child, expected in source_mode_repairs(path):
+        child.chmod(expected)
 
 
 def publish(path, data):
@@ -289,6 +328,7 @@ class Maintenance:
         self.state = root / "var/lib/xone-decky-maintenance"
         self.journal = self.state / "operation.json"
         self.ownership = self.state / "config.json"
+        self.rollback = self.state / "rollback.json"
         self.record = {}
 
     def phase(self, stage):
@@ -373,7 +413,7 @@ class Maintenance:
         return self.root / "usr/src" / f"{name}-{version}"
 
     def legacy_upstream(self, name, version):
-        if EXPERIMENTAL_XONE or name != "xone":
+        if name != "xone":
             return False
         expected = LEGACY_UPSTREAM_XONE.get(version)
         if expected is None:
@@ -400,12 +440,25 @@ class Maintenance:
             dirty = self.run("git", "-C", str(src), "status", "--porcelain")
         except subprocess.CalledProcessError:
             return False
-        return (
+        exact_source = (
             origin.removesuffix(".git") == "https://github.com/dlundqvist/xone"
             and described == version
             and commit == expected
-            and not dirty
         )
+        if not exact_source:
+            return False
+        if not dirty:
+            return True
+        diff = self.run(
+            "git",
+            "-C",
+            str(src),
+            "diff",
+            "--no-ext-diff",
+            "--unified=0",
+            "--",
+        )
+        return version_only_diff(diff, version)
 
     def check_registration(self, name, version):
         src = self.source(name, version)
@@ -426,17 +479,27 @@ class Maintenance:
     def firmware(self, pid):
         return self.root / "usr/lib/firmware" / f"xone_dongle_{pid}.bin"
 
-    def verify_firmware(self, pid):
+    def verify_firmware(self, pid, allow_unsafe_mode=False):
         path = self.firmware(pid)
         info = path.lstat()
-        if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+        if (
+            not allow_unsafe_mode
+            and stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.geteuid()
+        ):
             require(
                 not info.st_mode & 0o022,
                 f"Unsafe ownership or mode on {path.name}. Permissions "
                 f"{stat.S_IMODE(info.st_mode):04o} allow writes by other users. "
                 "Review the file permissions and checksum before repair.",
             )
-        trusted(path)
+        if allow_unsafe_mode:
+            require(
+                stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid(),
+                f"Unsafe ownership on {path.name}.",
+            )
+        else:
+            trusted(path)
         require(
             path.stat().st_size <= LIMIT
             and sha(path.read_bytes()) == FIRMWARE[pid][-1],
@@ -663,10 +726,9 @@ class Maintenance:
             "Missing autoload or blacklist configuration.",
         )
         version = versions["xone"]
-        label = "experimental" if version == FORK[1][:12] else "upstream"
-        return f"Driver files, firmware and configuration passed checks for this kernel. Installed xone: {label} ({version})."
+        return f"Driver files, firmware and configuration passed checks for this kernel. Installed xone: upstream ({version})."
 
-    def preflight(self, remove):
+    def preflight(self, remove, rollback=False):
         trusted(self.root / "var/lib", True)
         if os.path.lexists(self.state):
             trusted(self.state, True)
@@ -710,20 +772,53 @@ class Maintenance:
         if os.path.lexists(self.root / "var/lib/dkms"):
             trusted(self.root / "var/lib/dkms", True)
         versions, ready = self.registrations(remove)
-        if not remove:
-            # Repair reuses registrations. Refuse to claim a different
-            # variant was installed or to replace a working driver.
-            actual_fork = versions["xone"] == FORK[1][:12]
+        previous = {}
+        source_modes = []
+        if rollback:
+            record = read_state(self.rollback)
             require(
-                actual_fork == EXPERIMENTAL_XONE,
-                "Installed xone differs from this package. No automatic driver switch. Keep the current driver or use a clean test installation.",
+                record.get("schema") == 1
+                and record.get("xone") in LEGACY_UPSTREAM_XONE,
+                "No reviewed driver rollback is available.",
             )
+            require(
+                versions.get("xone") == VERSIONS["xone"]
+                and "xone" in ready
+                and len(ready) == len(PINS),
+                "The installed driver no longer matches the rollback point.",
+            )
+            previous["xone"] = versions["xone"]
+            versions["xone"] = record["xone"]
+            require(
+                self.source("xone", versions["xone"]).is_dir(),
+                "The previous xone source is unavailable.",
+            )
+            require(
+                self.legacy_upstream("xone", versions["xone"]),
+                "The previous xone source is not reviewed upstream.",
+            )
+        elif (
+            versions["xone"] != VERSIONS["xone"]
+            and "xone" in ready
+            and len(ready) == len(PINS)
+        ):
+            previous["xone"] = versions["xone"]
+            versions["xone"] = VERSIONS["xone"]
+            self.check_registration("xone", previous["xone"])
+        for name, version in versions.items():
+            src = self.source(name, version)
+            if (name, version) in BUILD_HASHES and src.is_dir():
+                verify_source(src, name, version)
+                source_modes.extend(str(child) for child, _ in source_mode_repairs(src))
         self.config(remove=remove, check=True)
         missing = []
+        firmware_mode_repairs = []
         if not remove:
             for pid in FIRMWARE:
                 if os.path.lexists(self.firmware(pid)):
-                    self.verify_firmware(pid)
+                    self.verify_firmware(pid, allow_unsafe_mode=True)
+                    if self.firmware(pid).stat().st_mode & 0o022:
+                        firmware_mode_repairs.append(pid)
                 else:
                     missing.append(pid)
             if missing:
@@ -742,7 +837,10 @@ class Maintenance:
             readonly=readonly,
             versions=versions,
             installed=ready,
+            previous=previous,
+            source_mode_repairs=source_modes,
             missing_firmware=missing,
+            firmware_mode_repairs=firmware_mode_repairs,
         )
 
     def stage(self, plan, work):
@@ -761,13 +859,38 @@ class Maintenance:
         self.phase("firmware")
         for pid in plan["missing_firmware"]:
             publish(self.firmware(pid), (work / f"{pid}.bin").read_bytes())
+        for pid in plan["firmware_mode_repairs"]:
+            self.firmware(pid).chmod(0o644)
         for pid in FIRMWARE:
             self.verify_firmware(pid)
         for name, version in plan["versions"].items():
-            if name in plan["installed"]:
-                continue
-            self.phase(f"install-{name}")
+            previous = plan["previous"].get(name)
             src = self.source(name, version)
+            if (name, version) in BUILD_HASHES and src.exists():
+                verify_source(src, name, version)
+                normalize_source_modes(src)
+            if name in plan["installed"] and previous is None:
+                continue
+            if previous is not None:
+                self.phase(f"replace-{name}")
+                for mod in MODULES:
+                    if (name == "xpad-noone") != (mod == "xpad_noone"):
+                        continue
+                    if self.loaded(mod):
+                        self.run("rmmod", mod)
+                        require(not self.loaded(mod), f"{mod} still loaded")
+                self.run(
+                    "dkms",
+                    "remove",
+                    "-m",
+                    name,
+                    "-v",
+                    previous,
+                    "-k",
+                    self.kernel,
+                )
+                require(not self.versions(name), f"Old {name} registration remains")
+            self.phase(f"install-{name}")
             if (work / name).exists():
                 with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
                     tree = Path(tmp) / name
@@ -775,8 +898,57 @@ class Maintenance:
                     verify_source(tree, name, version)
                     require(not os.path.lexists(src), f"Source path changed for {name}")
                     tree.rename(src)
-            verify_source(src, name, version)
-            self.run("dkms", "install", "-m", name, "-v", version, "-k", self.kernel)
+            if (name, version) in BUILD_HASHES:
+                verify_source(src, name, version)
+            else:
+                require(
+                    self.legacy_upstream(name, version),
+                    f"Unrecognized {name}/{version} rollback source",
+                )
+            if (name, version) in BUILD_HASHES:
+                normalize_source_modes(src)
+            try:
+                self.run(
+                    "dkms", "install", "-m", name, "-v", version, "-k", self.kernel
+                )
+            except Exception as error:
+                if previous is None:
+                    raise
+                recovery_error = None
+                try:
+                    partial = self.versions(name)
+                    if self.kernel in partial:
+                        self.run(
+                            "dkms",
+                            "remove",
+                            "-m",
+                            name,
+                            "-v",
+                            partial[self.kernel][0],
+                            "-k",
+                            self.kernel,
+                        )
+                    self.run(
+                        "dkms",
+                        "install",
+                        "-m",
+                        name,
+                        "-v",
+                        previous,
+                        "-k",
+                        self.kernel,
+                    )
+                except Exception as recovery:
+                    recovery_error = recovery
+                if recovery_error is not None:
+                    raise RuntimeError(
+                        f"{name} update failed and automatic DKMS restoration "
+                        f"also failed: {recovery_error}"
+                    ) from error
+                raise RuntimeError(
+                    f"{name} update failed; the previous DKMS registration "
+                    "was restored"
+                ) from error
         self.phase("verify-install")
         versions, ready = self.registrations(False)
         require(
@@ -841,8 +1013,8 @@ class Maintenance:
             "Drivers removed. Firmware, sources and unmanaged configuration retained."
         )
 
-    def execute(self, remove=False):
-        plan = self.preflight(remove)
+    def execute(self, remove=False, rollback=False):
+        plan = self.preflight(remove, rollback)
         self.state.mkdir(mode=0o700, exist_ok=True)
         trusted(self.state, True)
         require(
@@ -856,19 +1028,25 @@ class Maintenance:
                 if not remove:
                     self.stage(plan, work)
                 require(
-                    self.preflight(remove) == plan, "System changed during preflight"
+                    self.preflight(remove, rollback) == plan,
+                    "System changed during preflight",
                 )
                 writable = (
                     remove
+                    or bool(plan["previous"])
+                    or bool(plan["source_mode_repairs"])
                     or len(plan["installed"]) != len(PINS)
                     or bool(plan["missing_firmware"])
+                    or bool(plan["firmware_mode_repairs"])
                     or any(not (self.root / rel).exists() for rel in CONFIG)
                 )
                 self.record = dict(
                     schema=1,
                     id=uuid.uuid4().hex,
                     kernel=self.kernel,
-                    action="uninstall" if remove else "install",
+                    action=(
+                        "uninstall" if remove else "rollback" if rollback else "install"
+                    ),
                     commits={n: p[1] for n, p in PINS.items()},
                     **plan,
                 )
@@ -892,6 +1070,17 @@ class Maintenance:
                         "SteamOS protection restoration failed",
                     )
                 self.record["result"] = message
+                if rollback:
+                    self.rollback.unlink(missing_ok=True)
+                elif plan["previous"].get("xone"):
+                    save(
+                        self.rollback,
+                        {
+                            "schema": 1,
+                            "kernel": self.kernel,
+                            "xone": plan["previous"]["xone"],
+                        },
+                    )
                 self.phase("complete")
                 return message
         finally:
@@ -904,7 +1093,9 @@ def interrupted(signum, frame):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("install", "uninstall", "inspect", "verify"))
+    parser.add_argument(
+        "action", choices=("install", "uninstall", "rollback", "inspect", "verify")
+    )
     action = parser.parse_args().action
     require(os.geteuid() == 0, "Driver maintenance requires root")
     os.chdir("/")
@@ -920,7 +1111,11 @@ def main():
         print(json.dumps(maintenance.inspect(), indent=2, sort_keys=True))
         return
     try:
-        print(maintenance.execute(remove=action == "uninstall"))
+        print(
+            maintenance.execute(
+                remove=action == "uninstall", rollback=action == "rollback"
+            )
+        )
     except Exception:
         if maintenance.record:
             print(

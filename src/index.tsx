@@ -83,6 +83,9 @@ const getInstallStatus = callable<
   fully_installed: boolean
   version: string
   driver_version: string | null
+  target_driver_version: string
+  driver_update_available: boolean
+  rollback_available: boolean
   update_channel: string
   error?: string
 }
@@ -102,6 +105,7 @@ interface Controller {
   id: string
   battery: string
   firmware: string
+  input_available: boolean
 }
 
 function Battery ({ level }: { level: string }): React.ReactElement {
@@ -125,6 +129,12 @@ const identifyController = callable<[id: string], {
   error?: string
 }>('identify_controller')
 
+const checkControllerInput = callable<[id: string], {
+  success: boolean
+  message?: string
+  error?: string
+}>('check_controller_input')
+
 const verifyDrivers = callable<[], { success: boolean, message?: string, error?: string }>('verify_drivers')
 
 const installDrivers = callable<
@@ -146,6 +156,13 @@ const uninstallDrivers = callable<
   message?: string
 }
 >('uninstall_drivers')
+
+const rollbackDrivers = callable<[], {
+  success: boolean
+  error?: string
+  output?: string
+  message?: string
+}>('rollback_drivers')
 
 const enablePairing = callable<
 [],
@@ -225,6 +242,9 @@ function DriverControls (): React.ReactElement {
   const notices = useSyncExternalStore(noticeStore.subscribe, noticeStore.getSnapshot)
   const storageError = useSyncExternalStore(noticeStore.subscribe, noticeStore.getStorageError)
   const [driverVersion, setDriverVersion] = useState<string | null>(null)
+  const [targetDriverVersion, setTargetDriverVersion] = useState<string>()
+  const [driverUpdateAvailable, setDriverUpdateAvailable] = useState(false)
+  const [rollbackAvailable, setRollbackAvailable] = useState(false)
   const [channel, setChannel] = useState<string>()
   const operation = backendOperation?.operation
   const health = useDiagnostics(`${backendOperation?.lifecycle_revision ?? ''}/${operation?.finished ?? ''}`, diagnostic)
@@ -275,6 +295,8 @@ function DriverControls (): React.ReactElement {
   const [controllersAvailable, setControllersAvailable] = useState<boolean | null>(null)
   const [controllersError, setControllersError] = useState<string | null>(null)
   const [identifying, setIdentifying] = useState<string | null>(null)
+  const [checkingInput, setCheckingInput] = useState<string | null>(null)
+  const [rollingBack, setRollingBack] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<{
     available: boolean
     version?: string
@@ -283,10 +305,9 @@ function DriverControls (): React.ReactElement {
     fileExists?: boolean
   }>({ available: false })
   const [isUpdating, setIsUpdating] = useState<boolean>(false)
-  const backendBusy = backendOperation?.active !== false || pairingLoading || identifying !== null || verifying || isInstalling || isUninstalling || isRefreshingAdapter || isUpdating
+  const backendBusy = backendOperation?.active !== false || pairingLoading || identifying !== null || checkingInput !== null || verifying || isInstalling || isUninstalling || rollingBack || isRefreshingAdapter || isUpdating
   const targetUnavailable = health.busy || adapter == null || snapshot?.layers.binding.code !== 'DRIVER_BOUND'
   const multiple = snapshot?.layers.usb.code === 'ADAPTER_AMBIGUOUS'
-  const experimentalDriver = version?.endsWith('.xone.1') === true
   const controllerImpact = controllersAvailable === true && controllersError === null
     ? `${controllers.length} wireless controller(s) currently detected.`
     : 'Wireless controller count unavailable.'
@@ -329,6 +350,9 @@ function DriverControls (): React.ReactElement {
         setIsInstalled(installStatus.fully_installed)
         setVersion(installStatus.version)
         setDriverVersion(installStatus.driver_version)
+        setTargetDriverVersion(installStatus.target_driver_version)
+        setDriverUpdateAvailable(installStatus.driver_update_available)
+        setRollbackAvailable(installStatus.rollback_available)
         setChannel(installStatus.update_channel)
         setInstallStatusKnown(installStatus.error === undefined)
         setInstallStatusError(installStatus.error ?? null)
@@ -452,6 +476,23 @@ function DriverControls (): React.ReactElement {
     }
   }
 
+  const handleInputCheck = async (id: string): Promise<void> => {
+    setCheckingInput(id)
+    toaster.toast({ title: 'Controller input check', body: 'Press a button or move a stick now.', duration: 8000 })
+    try {
+      const result = await checkControllerInput(id)
+      if (result.success) {
+        notify('Controller input detected', result.message ?? 'Input was received.')
+      } else {
+        notify('Controller input not detected', result.error ?? 'No input received.')
+      }
+    } catch (e) {
+      notify('Controller input check failed', String(e))
+    } finally {
+      setCheckingInput(null)
+    }
+  }
+
   const handleVerify = async (): Promise<void> => {
     setVerifying(true)
     setVerification(null)
@@ -509,6 +550,22 @@ function DriverControls (): React.ReactElement {
       notify('Uninstallation failed', String(e), 8000)
     } finally {
       setIsUninstalling(false)
+    }
+  }
+
+  const handleRollback = async (): Promise<void> => {
+    setRollingBack(true)
+    try {
+      const result = await rollbackDrivers()
+      if (result.success) {
+        notify('Driver rollback complete', result.message ?? 'Previous driver restored.', 5000, result.output)
+      } else {
+        notify('Driver rollback failed', result.error ?? 'Rollback failed.', 8000, result.output)
+      }
+    } catch (e) {
+      notify('Driver rollback failed', String(e), 8000)
+    } finally {
+      setRollingBack(false)
     }
   }
 
@@ -717,13 +774,25 @@ function DriverControls (): React.ReactElement {
             {showControllers && menu('Controllers')}
             {showControllers && section === 'Controllers' && controllers.map((controller, index) => (
               <PanelSectionRow key={controller.id}>
+                <div className='xone-controller'>
+                  <div>
+                    <strong>Controller {index + 1}</strong>
+                    <div className='xone-sub'>Firmware {controller.firmware} · {controller.input_available ? 'Input node ready' : 'Input node missing'}</div>
+                  </div>
+                </div>
                 <ButtonItem
                   layout='below'
-                  description={`Firmware ${controller.firmware} · Short rumble`}
-                  disabled={backendBusy || targetUnavailable}
+                  disabled={backendBusy || targetUnavailable || !controller.input_available}
+                  onClick={() => { void handleInputCheck(controller.id) }}
+                >
+                  {checkingInput === controller.id ? 'Checking input…' : 'Check controller input'}
+                </ButtonItem>
+                <ButtonItem
+                  layout='below'
+                  disabled={backendBusy || targetUnavailable || !controller.input_available}
                   onClick={() => { void handleIdentify(controller.id) }}
                 >
-                  {identifying === controller.id ? 'Identifying…' : `Identify controller ${index + 1}`}
+                  {identifying === controller.id ? 'Identifying…' : 'Short rumble'}
                 </ButtonItem>
               </PanelSectionRow>
             ))}
@@ -773,9 +842,8 @@ function DriverControls (): React.ReactElement {
                   <>
                     <PanelSectionRow>
                       <div className='xone-sub'>
-                        {experimentalDriver && <div>Experimental xone installer</div>}
                         Plugin · {version ?? 'Unknown'} {snapshot?.plugin_commit?.slice(0, 7)}<br />
-                        xone · {driverVersion ?? 'Version unavailable'}<br />
+                        xone · {driverVersion ?? 'Version unavailable'}{driverUpdateAvailable && ` · Update to ${targetDriverVersion ?? 'pinned upstream'}`}<br />
                         Kernel · {snapshot?.kernel ?? 'Unknown'}<br />
                         Updates · {channel === 'development' ? 'Off (development)' : channel ?? 'Unknown'}
                       </div>
@@ -784,15 +852,30 @@ function DriverControls (): React.ReactElement {
                       <ButtonItem
                         layout='below'
                         onClick={() => confirmAction(
-                          isInstalled ? 'Repair drivers' : 'Install drivers',
-                          `${experimentalDriver ? 'Experimental xone fork. Live installation and rollback are unverified. ' : ''}This may temporarily disable filesystem protection, install pinned drivers and Microsoft firmware, and blacklist xpad and mt76x2u. Legacy controllers and USB Wi-Fi may stop working. Active conflicting drivers block installation. ${controllerImpact}`,
+                          !isInstalled ? 'Install drivers' : driverUpdateAvailable ? 'Update drivers' : 'Reinstall drivers',
+                          `${driverUpdateAvailable ? `Update xone from ${driverVersion ?? 'the installed release'} to ${targetDriverVersion ?? 'the pinned upstream release'}. A rollback point will be saved. ` : ''}This may temporarily disable filesystem protection, install pinned upstream drivers and Microsoft firmware, and blacklist xpad and mt76x2u. Legacy controllers and USB Wi-Fi may stop working. Active conflicting drivers block installation. ${controllerImpact}`,
                           handleInstall
                         )}
                         disabled={!installStatusKnown || checkingInstall || backendBusy || multiple || health.busy}
                       >
-                        {isInstalling ? 'Installing…' : isInstalled ? 'Repair drivers' : 'Install drivers'}
+                        {isInstalling ? 'Installing…' : !isInstalled ? 'Install drivers' : driverUpdateAvailable ? 'Update drivers' : 'Reinstall drivers'}
                       </ButtonItem>
                     </PanelSectionRow>
+                    {rollbackAvailable && (
+                      <PanelSectionRow>
+                        <ButtonItem
+                          layout='below'
+                          onClick={() => confirmAction(
+                            'Roll back drivers',
+                            'Restore the previously verified xone release. This temporarily unloads wireless controller support. The installed xpad-noone driver remains unchanged.',
+                            handleRollback
+                          )}
+                          disabled={checkingInstall || backendBusy || multiple || health.busy}
+                        >
+                          {rollingBack ? 'Rolling back…' : 'Roll back to previous xone'}
+                        </ButtonItem>
+                      </PanelSectionRow>
+                    )}
                     {installStatusKnown && isInstalled && (
                       <PanelSectionRow>
                         <ButtonItem

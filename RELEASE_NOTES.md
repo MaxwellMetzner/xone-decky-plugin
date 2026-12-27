@@ -1,18 +1,24 @@
-## Xone Driver Manager 0.4.0-rc.2 for Steam Deck
+# Xone Driver Manager preview
 
-Independent, AI-assisted preview. This fork adds a compact controller and battery view, diagnostics and read-only driver verification. It does not issue USB resets.
+Independent AI-assisted Decky preview for managing the upstream xone and
+xpad-noone drivers on Steam Deck.
 
-**Choose one plugin ZIP.** Both install as Xone Driver Manager. The ZIP installs the panel. Installing drivers takes a separate confirmation.
+## Highlights
 
-- **Working Deck** - Choose `xone-decky-0.4.0-rc.2-upstream.zip` and keep your driver.
-- **Clean test system only** - Choose `xone-decky-0.4.0-rc.2-experimental.zip` for the [modified driver](https://github.com/MaxwellMetzner/xone/tree/530281fff8687cd42bf3e15ba948e2c81c33e256). The attached xone tarball is its source. No kernel binaries or firmware are distributed.
+- Pins upstream xone v0.6.1, including the first-generation Xbox Wireless
+  Adapter reconnect fix for `045e:02e6`.
+- Supports driver installation, verification, reinstallation, update and
+  rollback.
+- Recognizes the reviewed legacy upstream DKMS installation instead of
+  reporting valid generated version substitutions as an unknown driver.
+- Repairs known `0666` firmware/source permissions created by older installers.
+- Shows wireless controllers, battery and firmware information.
+- Adds explicit real-input and short-rumble checks.
+- Keeps driver changes behind confirmation and records a rollback point.
 
-Verify your ZIP against `SHA256SUMS`. In Decky settings enable Developer Mode and install the intact ZIP from the Developer menu. Open **Advanced > Drivers > Verify drivers** on existing installations.
+The plugin does not bundle a kernel module or firmware. Installation downloads
+and verifies the pinned source and firmware, and may temporarily disable the
+SteamOS read-only filesystem.
 
-The release also includes `xone-steam-deck-repair.desktop` for repeated SteamOS
-update recovery. It downloads the current repair helper from this repository's
-`main` branch and runs it manually with sudo.
-
-[Read the prerequisites and recovery instructions before installing drivers.](https://github.com/MaxwellMetzner/xone-decky-plugin/blob/steam-deck-0.4.0-rc.2/README.md#install-the-experimental-driver-on-a-clean-test-system) On a clean, backed-up test system, check for **Experimental xone installer** under **Advanced > Drivers > Driver options**, then choose **Install drivers**. Verify `experimental (530281fff868)`. Repair cannot convert a working stock installation. Driver changes can affect other USB devices. Restoring a plugin ZIP cannot restore drivers.
-
-Both RC2 packages and the modified driver's installation and rollback still need hardware validation. Earlier gameplay checks used stock xone. Long sleep can leave the adapter offline. No latency improvement is claimed. Please keep reports about this preview with the forks.
+Read [README.md](README.md) before installing. A plugin ZIP replaces the panel;
+it does not by itself update or remove drivers.

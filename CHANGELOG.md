@@ -2,11 +2,13 @@
 
 ### Unreleased
 
-- Merge the Steam Deck reliability panel, diagnostics and pinned driver profiles into `main`.
+- Merge the Steam Deck reliability panel, diagnostics and managed driver lifecycle into `main`.
 - Add a manual Desktop repair launcher for restoring Decky and repairing the installed driver after SteamOS updates.
-- Recognize the exact reviewed legacy upstream DKMS registration created by the previous installer, while rejecting dirty or unknown source trees.
+- Recognize the exact reviewed legacy upstream DKMS registration, including its generated `#VERSION#` substitutions, while rejecting other source changes.
+- Pin the upstream xone v0.6.1 release and provide install, update, reinstall, verification and rollback.
+- Repair safely recoverable firmware and source permissions that were created by older installers.
 - Force-repair missing DKMS/tool/header executables after SteamOS updates and package the Desktop recovery assets with releases.
-- Increase controller identification rumble and report when the request succeeds.
+- Add a real controller input check alongside rumble identification and report both failures and observed events.
 
 ### 0.4.0-rc.2
 

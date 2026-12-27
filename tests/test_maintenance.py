@@ -165,26 +165,9 @@ class MaintenanceTests(unittest.TestCase):
                 ),
             )
 
-    def test_repair_cannot_switch_driver_profiles(self):
-        self.driver.execute()
-        self.calls.clear()
-        before = self.driver.journal.read_bytes()
-        with patch.object(m, "EXPERIMENTAL_XONE", not m.EXPERIMENTAL_XONE):
-            with self.assertRaisesRegex(ValueError, "No automatic driver switch"):
-                self.driver.execute()
-        self.assertEqual(before, self.driver.journal.read_bytes())
-        self.assertEqual(self.protection, "enabled")
-        self.assertFalse(
-            any(
-                c[0] == "fetch" or c[:2] in (("dkms", "install"), ("dkms", "remove"))
-                for c in self.calls
-            )
-        )
-
     def test_verification_identifies_the_registered_driver(self):
         self.driver.execute()
-        name = "experimental" if m.EXPERIMENTAL_XONE else "upstream"
-        self.assertIn(f"{name} ({m.VERSIONS['xone']})", self.driver.verify())
+        self.assertIn(f"upstream ({m.VERSIONS['xone']})", self.driver.verify())
 
     def test_versions_accepts_exact_reviewed_legacy_upstream_registration(self):
         version = "0.5.8-92-ge3785d7"
@@ -243,7 +226,7 @@ class MaintenanceTests(unittest.TestCase):
         ):
             self.assertFalse(self.driver.legacy_upstream("xone", version))
 
-    def test_versions_rejects_dirty_legacy_upstream_source(self):
+    def test_versions_accepts_only_version_placeholder_legacy_changes(self):
         version = "0.5.8-92-ge3785d7"
         source = self.root / "usr/src" / f"xone-{version}"
         source.mkdir()
@@ -259,6 +242,19 @@ class MaintenanceTests(unittest.TestCase):
                     ("describe", "--tags"): f"v{version}",
                     ("rev-parse", "HEAD"): m.LEGACY_UPSTREAM_XONE[version],
                     ("status", "--porcelain"): " M Kbuild",
+                    (
+                        "diff",
+                        "--no-ext-diff",
+                        "--unified=0",
+                        "--",
+                    ): (
+                        "diff --git a/Kbuild b/Kbuild\n"
+                        "--- a/Kbuild\n"
+                        "+++ b/Kbuild\n"
+                        "@@ -1 +1 @@\n"
+                        '-MODULE_VERSION("#VERSION#");\n'
+                        f'+MODULE_VERSION("{version}");\n'
+                    ),
                 }[operation]
             raise AssertionError(args)
 
@@ -266,7 +262,41 @@ class MaintenanceTests(unittest.TestCase):
             patch.object(m, "trusted"),
             patch.object(self.driver, "run", side_effect=run),
         ):
-            self.assertFalse(self.driver.legacy_upstream("xone", version))
+            self.assertTrue(self.driver.legacy_upstream("xone", version))
+
+    def test_versions_rejects_other_legacy_source_changes(self):
+        with patch.object(
+            m,
+            "LEGACY_UPSTREAM_XONE",
+            {"0.5.8-92-ge3785d7": "e3785d761005f8287d560bc6725234c12825022f"},
+        ):
+            version = next(iter(m.LEGACY_UPSTREAM_XONE))
+            source = self.root / "usr/src" / f"xone-{version}"
+            source.mkdir()
+            (source / ".git").mkdir()
+
+            def run(*args):
+                operation = args[3:]
+                return {
+                    ("config", "--get", "remote.origin.url"): (
+                        "https://github.com/dlundqvist/xone"
+                    ),
+                    ("describe", "--tags"): f"v{version}",
+                    ("rev-parse", "HEAD"): m.LEGACY_UPSTREAM_XONE[version],
+                    ("status", "--porcelain"): " M Kbuild",
+                    (
+                        "diff",
+                        "--no-ext-diff",
+                        "--unified=0",
+                        "--",
+                    ): "-old code\n+new code\n",
+                }[operation]
+
+            with (
+                patch.object(m, "trusted"),
+                patch.object(self.driver, "run", side_effect=run),
+            ):
+                self.assertFalse(self.driver.legacy_upstream("xone", version))
 
     def test_install_verify_no_rebuild_and_remove(self):
         self.assertIn("No Xbox adapter", self.driver.execute())
@@ -294,6 +324,34 @@ class MaintenanceTests(unittest.TestCase):
         self.calls.clear()
         self.driver.execute()
         self.assertFalse(any(c[0] == "fetch" for c in self.calls))
+
+    def test_reviewed_legacy_driver_updates_and_rolls_back(self):
+        old = next(iter(m.LEGACY_UPSTREAM_XONE))
+        self.driver.execute()
+        self.rows["xone"] = f"xone/{old}, {self.kernel}, x86_64: installed"
+        (self.root / "usr/src" / f"xone-{old}").mkdir()
+        link = self.root / "var/lib/dkms/xone/0.6.1/source"
+        link.unlink()
+        link.parent.rmdir()
+        link = self.root / "var/lib/dkms/xone" / old / "source"
+        link.parent.mkdir()
+        link.symlink_to(self.root / "usr/src" / f"xone-{old}")
+        self.calls.clear()
+        with (
+            patch.object(self.driver, "legacy_upstream", return_value=True),
+            patch.object(self.driver, "check_registration"),
+            patch.object(self.driver, "check_modules"),
+        ):
+            self.driver.execute()
+            self.assertEqual(
+                self.rows["xone"], f"xone/0.6.1, {self.kernel}, x86_64: installed"
+            )
+            self.assertEqual(m.read_state(self.driver.rollback)["xone"], old)
+            self.driver.execute(rollback=True)
+        self.assertEqual(
+            self.rows["xone"], f"xone/{old}, {self.kernel}, x86_64: installed"
+        )
+        self.assertFalse(self.driver.rollback.exists())
 
     def test_existing_sources_and_unmanaged_or_changed_config_survive(self):
         rel = list(m.CONFIG)
@@ -413,13 +471,11 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(self.driver.journal.exists())
         self.assertNotIn(("steamos-readonly", "disable"), self.calls)
 
-    def test_legacy_firmware_with_matching_bytes_but_unsafe_mode_is_preserved(self):
+    def test_repair_fixes_matching_legacy_firmware_permissions(self):
         firmware = self.driver.firmware("02fe")
         firmware.chmod(0o666)
-        with self.assertRaisesRegex(ValueError, "Unsafe ownership or mode"):
-            self.driver.execute()
-        self.assertEqual(firmware.stat().st_mode & 0o777, 0o666)
-        self.assert_untouched()
+        self.driver.execute()
+        self.assertEqual(firmware.stat().st_mode & 0o777, 0o644)
 
     def test_verify_checks_existing_files_without_install_or_protection_changes(self):
         self.driver.execute()

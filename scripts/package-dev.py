@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import ZipFile
 
-
 IMAGE = "ghcr.io/steamdeckhomebrew/builder"
 IMAGE_DIGEST = "sha256:e2616e391f3ae9a46c4cf906b1091220c2506e7fb1301e16a2a72409efbce7c5"
 CLI_SHA = "f30c23f822e7d0570f48b2e7d7cab22206473f27b6bb1c821b85df8903dd32aa"
@@ -25,7 +24,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prepare(source, commit, experimental):
+def prepare(source, commit):
     package = source / "package.json"
     plugin = source / "plugin.json"
     helper = source / "defaults/scripts/xone_maintenance.py"
@@ -36,26 +35,12 @@ def prepare(source, commit, experimental):
         or meta.get("xoneUpdateChannel") != "development"
     ):
         raise ValueError("Unexpected version or updater policy")
-    original = "EXPERIMENTAL_XONE = False"
-    text = helper.read_text()
-    if text.count(original) != 1:
-        raise ValueError("Expected one stock driver selector")
-    if experimental:
-        if "-" not in meta["version"]:
-            raise ValueError("Use a prerelease version for experimental drivers")
-        helper.write_text(text.replace(original, "EXPERIMENTAL_XONE = True"))
-        meta["version"] += ".xone.1"
-        info["version"] = meta["version"]
-        plugin.write_text(json.dumps(info, indent=4) + "\n")
     cfg = runpy.run_path(str(helper))
-    if (
-        cfg["EXPERIMENTAL_XONE"] != experimental
-        or (cfg["PINS"]["xone"] == cfg["FORK"]) != experimental
-    ):
-        raise ValueError("Driver selection mismatch")
+    if cfg["PINS"]["xone"][0] != "dlundqvist":
+        raise ValueError("Expected upstream xone driver")
     meta["xoneBuildCommit"] = commit
     meta["xoneDriverCommit"] = cfg["PINS"]["xone"][1]
-    meta["xoneDriverProfile"] = "experimental" if experimental else "upstream"
+    meta["xoneDriverProfile"] = "upstream"
     package.write_text(json.dumps(meta, indent=2) + "\n")
     return meta
 
@@ -63,7 +48,6 @@ def prepare(source, commit, experimental):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="new output directory")
-    parser.add_argument("--experimental-xone", action="store_true")
     args = parser.parse_args()
     dest = args.destination.resolve()
     if dest.exists():
@@ -95,7 +79,7 @@ def main():
         subprocess.run(
             ["git", "-C", source, "checkout", "--quiet", "--detach", commit], check=True
         )
-        meta = prepare(source, commit, args.experimental_xone)
+        meta = prepare(source, commit)
         subprocess.run(
             [
                 cli,

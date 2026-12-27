@@ -10,6 +10,7 @@ import ctypes
 import struct
 import errno
 import re
+import select
 import functools
 import runpy
 import time
@@ -27,6 +28,9 @@ diagnostics = SimpleNamespace(**runpy.run_path(str(_diagnostic_script)))
 runtime = SimpleNamespace(
     **runpy.run_path(str(_diagnostic_script.with_name("xone_runtime.py")))
 )
+maintenance = SimpleNamespace(
+    **runpy.run_path(str(_diagnostic_script.with_name("xone_maintenance.py")))
+)
 
 # Constants
 DONGLE_PAIRING_GLOB = "/sys/bus/usb/drivers/xone-dongle/*/pairing"
@@ -37,6 +41,7 @@ XONE_DRIVER_UNBIND = "/sys/bus/usb/drivers/xone-dongle/unbind"
 # A failed firmware load on the Deck surfaced 5.137 seconds after binding.
 LEGACY_SETTLE_SECONDS = 7
 REFRESH_TIMEOUT_SECONDS = 35
+INPUT_CHECK_TIMEOUT_SECONDS = 8
 
 MAINTENANCE_ENV = {
     "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
@@ -573,6 +578,12 @@ class Plugin:
             "fully_installed": xone_installed and xpad_installed,
             "version": version,
             "driver_version": driver_version,
+            "target_driver_version": maintenance.VERSIONS["xone"],
+            "driver_update_available": xone_installed
+            and driver_version != maintenance.VERSIONS["xone"],
+            "rollback_available": os.path.exists(
+                "/var/lib/xone-decky-maintenance/rollback.json"
+            ),
             "update_channel": (
                 "development" if development_updates_disabled() else "upstream"
             ),
@@ -928,12 +939,75 @@ class Plugin:
                         "firmware": _read_optional(
                             os.path.join(client, "firmware_version")
                         ),
+                        "input_available": bool(
+                            glob.glob(os.path.join(client, "input", "input*", "event*"))
+                        ),
                     }
                 )
             return {"available": available, "controllers": controllers}
         except OSError as e:
             decky.logger.error(f"Error reading controllers: {e}")
             return {"error": str(e)}
+
+    @observed_operation
+    async def check_controller_input(self, client_id: str) -> dict:
+        """Wait briefly for real input from a currently connected gamepad."""
+        try:
+            _, clients = _wireless_gamepads()
+            client = next(
+                (p for p in clients if os.path.basename(p) == client_id), None
+            )
+            if client is None:
+                return {"success": False, "error": "Controller is no longer connected"}
+            events = sorted(
+                glob.glob(os.path.join(client, "input", "input*", "event*"))
+            )
+            if not events:
+                return {"success": False, "error": "Controller input is not available"}
+            event_name = os.path.basename(events[0])
+            if not event_name.startswith("event") or not event_name[5:].isdigit():
+                return {"success": False, "error": "Invalid controller input device"}
+            fd = os.open(
+                os.path.join("/dev/input", event_name), os.O_RDONLY | os.O_NONBLOCK
+            )
+            try:
+                deadline = time.monotonic() + INPUT_CHECK_TIMEOUT_SECONDS
+                observed = 0
+                while time.monotonic() < deadline:
+                    readable, _, _ = await asyncio.to_thread(
+                        select.select,
+                        [fd],
+                        [],
+                        [],
+                        min(0.25, deadline - time.monotonic()),
+                    )
+                    if not readable:
+                        continue
+                    data = os.read(fd, 24 * 16)
+                    for offset in range(0, len(data) - 23, 24):
+                        _, _, event_type, code, value = struct.unpack_from(
+                            "@llHHi", data, offset
+                        )
+                        if event_type in (1, 2, 3) and (event_type != 2 or value != 0):
+                            observed += 1
+                    if observed:
+                        return {
+                            "success": True,
+                            "message": f"Controller input received ({observed} event(s)).",
+                        }
+                return {
+                    "success": False,
+                    "code": "INPUT_NOT_OBSERVED",
+                    "error": (
+                        "No button or axis input was received. Move a stick or press "
+                        "a button, then check again."
+                    ),
+                }
+            finally:
+                os.close(fd)
+        except OSError as e:
+            decky.logger.error(f"Error checking controller input {client_id}: {e}")
+            return {"success": False, "error": str(e)}
 
     @observed_operation
     async def identify_controller(self, client_id: str) -> dict:
@@ -1568,6 +1642,33 @@ class Plugin:
         except Exception as e:
             decky.logger.error(f"Error during uninstallation: {e}")
             return {"success": False, "error": str(e)}
+
+    @observed_operation
+    async def rollback_drivers(self) -> dict:
+        """Restore the reviewed driver version replaced by the last update."""
+        helper = _diagnostic_script.with_name("xone_maintenance.py")
+        try:
+            result = await runtime.run(
+                ["/usr/bin/python3", "-I", "-B", str(helper), "rollback"],
+                pass_fds=(self._mutation_fd,) if self._mutation_fd is not None else (),
+                timeout=600,
+                env=MAINTENANCE_ENV,
+            )
+        except subprocess.TimeoutExpired:
+            return {"success": False, "error": "Driver rollback timed out."}
+        if result.returncode:
+            return {
+                "success": False,
+                "error": result.stderr.strip().removeprefix("Maintenance stopped: ")
+                or "Driver rollback unavailable.",
+                "output": result.stdout,
+            }
+        await self._save_kernel_version()
+        return {
+            "success": True,
+            "message": "Previous xone driver restored.",
+            "output": result.stdout,
+        }
 
     async def _execute_operation(self, method, args, kwargs, state):
         start = time.monotonic()

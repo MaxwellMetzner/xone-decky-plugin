@@ -23,25 +23,17 @@ class ReleaseProfiles(unittest.TestCase):
             shutil.copyfile(ROOT / rel, target / rel)
         return target
 
-    def test_each_profile_identifies_its_own_pinned_source(self):
-        for experimental in (False, True):
-            dest = self.checkout()
-            package = prepare(dest, "c" * 40, experimental)
-            plugin = json.loads((dest / "plugin.json").read_text())
-            cfg = runpy.run_path(str(dest / "defaults/scripts/xone_maintenance.py"))
-            owner, pin, archive = cfg["PINS"]["xone"]
-            self.assertEqual(package["version"], plugin["version"])
-            self.assertEqual(package["version"].endswith(".xone.1"), experimental)
-            self.assertEqual(owner, "MaxwellMetzner" if experimental else "dlundqvist")
-            self.assertEqual(package["xoneDriverCommit"], pin)
-            self.assertEqual(cfg["VERSIONS"]["xone"], pin[:12])
-            self.assertIn(("xone", pin[:12]), cfg["BUILD_HASHES"])
-            self.assertEqual(len(archive), 64)
-            self.assertEqual(package["xoneUpdateChannel"], "development")
-            self.assertEqual(cfg["PINS"]["xpad-noone"][0], "forkymcforkface")
-
-    def test_cannot_package_unexpected_profile(self):
+    def test_package_identifies_its_pinned_upstream_source(self):
         dest = self.checkout()
-        prepare(dest, "c" * 40, True)
-        with self.assertRaisesRegex(ValueError, "selector"):
-            prepare(dest, "c" * 40, False)
+        package = prepare(dest, "c" * 40)
+        plugin = json.loads((dest / "plugin.json").read_text())
+        cfg = runpy.run_path(str(dest / "defaults/scripts/xone_maintenance.py"))
+        owner, pin, archive = cfg["PINS"]["xone"]
+        self.assertEqual(package["version"], plugin["version"])
+        self.assertFalse(package["version"].endswith(".xone.1"))
+        self.assertEqual(owner, "dlundqvist")
+        self.assertEqual(package["xoneDriverCommit"], pin)
+        self.assertIn(("xone", cfg["VERSIONS"]["xone"]), cfg["BUILD_HASHES"])
+        self.assertEqual(len(archive), 64)
+        self.assertEqual(package["xoneUpdateChannel"], "development")
+        self.assertEqual(cfg["PINS"]["xpad-noone"][0], "forkymcforkface")

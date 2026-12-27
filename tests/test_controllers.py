@@ -52,8 +52,18 @@ class ControllerTests(unittest.TestCase):
             {
                 "available": True,
                 "controllers": [
-                    {"id": "gip0.0", "battery": "Normal", "firmware": "5.13.3146.0"},
-                    {"id": "gip2.0", "battery": "Unknown", "firmware": "Unknown"},
+                    {
+                        "id": "gip0.0",
+                        "battery": "Normal",
+                        "firmware": "5.13.3146.0",
+                        "input_available": False,
+                    },
+                    {
+                        "id": "gip2.0",
+                        "battery": "Unknown",
+                        "firmware": "Unknown",
+                        "input_available": False,
+                    },
                 ],
             },
         )
@@ -119,7 +129,7 @@ class ControllerTests(unittest.TestCase):
             main.struct.unpack("@llHHi", write.call_args.args[1])[2:], (0x15, 3, 1)
         )
         self.assertEqual(calls, [(42, 0x40304580), (42, 0x40044581)])
-        close.assert_called_once_with(42)
+        close.assert_any_call(42)
 
     def test_identify_surfaces_rumble_errors_and_closes_input(self):
         client = self.client("gip0.0")
@@ -138,7 +148,7 @@ class ControllerTests(unittest.TestCase):
         ):
             result = asyncio.run(main.Plugin().identify_controller("gip0.0"))
         self.assertEqual(result, {"success": False, "error": "Rumble unavailable"})
-        close.assert_called_once_with(42)
+        close.assert_any_call(42)
 
     def test_identify_refuses_reused_or_missing_input(self):
         client = self.client("gip0.0")
@@ -164,7 +174,38 @@ class ControllerTests(unittest.TestCase):
             result = asyncio.run(main.Plugin().identify_controller("gip0.0"))
         self.assertFalse(result["success"])
         ioctl.assert_not_called()
-        close.assert_called_once_with(42)
+        close.assert_any_call(42)
+
+    def test_input_check_requires_an_observed_button_or_axis_event(self):
+        client = self.client("gip0.0")
+        event = client / "input" / "input0" / "event0"
+        event.mkdir(parents=True)
+        button = main.struct.pack("@llHHi", 0, 0, 1, 304, 1)
+        sync = main.struct.pack("@llHHi", 0, 0, 0, 0, 0)
+        with (
+            patch.object(main.os, "open", return_value=42),
+            patch.object(main.os, "read", return_value=sync + button),
+            patch.object(main.os, "close") as close,
+            patch.object(main.select, "select", return_value=([42], [], [])),
+        ):
+            result = asyncio.run(main.Plugin().check_controller_input("gip0.0"))
+        self.assertTrue(result["success"])
+        self.assertIn("1 event", result["message"])
+        close.assert_any_call(42)
+
+    def test_input_check_reports_connected_but_inactive_controller(self):
+        client = self.client("gip0.0")
+        (client / "input" / "input0" / "event0").mkdir(parents=True)
+        with (
+            patch.object(main.os, "open", return_value=42),
+            patch.object(main.select, "select", return_value=([], [], [])),
+            patch.object(main, "INPUT_CHECK_TIMEOUT_SECONDS", 0.01),
+            patch.object(main.os, "close") as close,
+        ):
+            result = asyncio.run(main.Plugin().check_controller_input("gip0.0"))
+        self.assertFalse(result["success"])
+        self.assertEqual(result["code"], "INPUT_NOT_OBSERVED")
+        close.assert_any_call(42)
 
 
 if __name__ == "__main__":
